@@ -38,9 +38,11 @@ The app checks `releases/latest` of this repository. To publish an update:
 
 1. Raise `version` in `Cargo.toml` (the .exe version info follows it).
 2. Write what changed in `release-notes.md` (shown in the app under "What's new").
-3. Commit, then push a tag `v<version>` (for example `git tag v3.3.0 && git push origin v3.3.0`).
+3. Commit and push to `main`.
 
-GitHub Actions (`.github/workflows/release.yml`) then builds `ProxyForge.exe` and publishes the release.
+GitHub Actions (`.github/workflows/release.yml`) sees a version with no release yet, builds
+`ProxyForge.exe`, tags `v<version>` and publishes the release. Pushes that don't change the
+version publish nothing.
 
 ## Credits
 

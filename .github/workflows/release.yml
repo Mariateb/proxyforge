@@ -1,14 +1,19 @@
-# Builds the Windows .exe and publishes a GitHub release when a version tag is pushed.
-# Tag format: v<version from Cargo.toml>, e.g. v3.2.1. Release text comes from release-notes.md.
+# Publishes a release whenever main has a version (Cargo.toml) that has no release yet:
+# builds the Windows .exe, tags v<version> and uses release-notes.md as the release text.
+# Can also be started by hand from the Actions tab.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -16,23 +21,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the tag matches Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Is this version already released?
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "v$v" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version $v"; exit 1
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$v is already released, nothing to do."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install MinGW
+        if: steps.ver.outputs.new == 'true'
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 
       - name: Install Rust
+        if: steps.ver.outputs.new == 'true'
         run: |
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
 
       - uses: actions/cache@v4
+        if: steps.ver.outputs.new == 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -41,9 +55,11 @@ jobs:
           key: win-${{ hashFiles('Cargo.lock') }}
 
       - name: Run tests
+        if: steps.ver.outputs.new == 'true'
         run: cargo test --release --bin proxyforge updater
 
       - name: Build ProxyForge.exe
+        if: steps.ver.outputs.new == 'true'
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
           WINDRES: x86_64-w64-mingw32-windres
@@ -54,14 +70,18 @@ jobs:
           ls -la dist
 
       - uses: actions/upload-artifact@v4
+        if: steps.ver.outputs.new == 'true'
         with:
           name: ProxyForge
           path: dist/ProxyForge.exe
 
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.ver.outputs.new == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: ProxyForge ${{ github.ref_name }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ProxyForge ${{ steps.ver.outputs.tag }}
           body_path: release-notes.md
           files: dist/ProxyForge.exe
+          make_latest: true
