@@ -22,7 +22,7 @@ pub enum JobResult {
     Imported { cards: Vec<Card>, missing: Vec<String> },
     ArtDownloaded { card_id: String, path: Result<PathBuf, String>, artist: String },
     Exported(Result<(String, PathBuf), String>),
-    Pages(Vec<crate::gfx::Img>, usize),
+    Pages(Vec<crate::export::PreviewPage>, usize),
     Flavors(Result<HashMap<String, String>, String>),
     TextSizes(Vec<(String, f32)>),
     Search(Result<(Vec<serde_json::Value>, bool, u64), String>, bool),
@@ -648,6 +648,12 @@ impl App {
         let first = self.project.cards.iter().position(|c| self.selected.contains(&c.id)).unwrap_or(0);
         let sel = std::mem::take(&mut self.selected);
         self.project.cards.retain(|c| !sel.contains(&c.id));
+        // fronts whose back face was deleted lose the link
+        for c in self.project.cards.iter_mut() {
+            if sel.contains(&c.back) {
+                c.back.clear();
+            }
+        }
         self.current = None;
         if !self.project.cards.is_empty() {
             let id = self.project.cards[first.min(self.project.cards.len() - 1)].id.clone();
@@ -1009,6 +1015,10 @@ impl App {
                     ui.close();
                     self.move_card(1);
                 }
+                if ui.button("Make tokens two-sided…").clicked() {
+                    ui.close();
+                    dialogs::open_token_pairs(self);
+                }
                 if ui.button("Sort by name").clicked() {
                     ui.close();
                     self.project.cards.sort_by_key(|c| c.name.to_lowercase());
@@ -1216,7 +1226,9 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(icon).color(icol)).selectable(false)).on_hover_text(status.as_str());
                 });
                 row.col(|ui| {
-                    ui.add(egui::Label::new(txt(&c.name)).truncate().selectable(false)).on_hover_text(status.as_str());
+                    // ↻ has a back face, ↪ is only printed as a back
+                    let shown = if c.back_only { format!("↪ {}", c.name) } else if !c.back.is_empty() { format!("{} ↻", c.name) } else { c.name.clone() };
+                    ui.add(egui::Label::new(txt(&shown)).truncate().selectable(false)).on_hover_text(status.as_str());
                 });
                 row.col(|ui| {
                     ui.add(egui::Label::new(RichText::new(&c.original_name).color(muted)).truncate().selectable(false));
@@ -1381,6 +1393,21 @@ impl App {
                     self.export_current_png();
                 }
             });
+            // jump between the two faces of a double-faced card
+            if let Some(i) = cur {
+                let c = &self.project.cards[i];
+                let other = if !c.back.is_empty() && self.idx(&c.back).is_some() {
+                    Some((c.back.clone(), "↻ Show the back"))
+                } else {
+                    self.project.cards.iter().find(|x| x.back == c.id).map(|x| (x.id.clone(), "↻ Show the front"))
+                };
+                if let Some((oid, label)) = other {
+                    ui.add_space(4.0);
+                    if ui.button(label).clicked() {
+                        self.select(&oid);
+                    }
+                }
+            }
         });
     }
 
@@ -1398,7 +1425,7 @@ impl App {
                 ui.label(&self.status);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let total: i64 = self.project.cards.iter().map(|c| c.copies.max(0)).sum();
+                let total: i64 = self.project.cards.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
                 let cards = self.project.cards.clone();
                 let ready = cards.iter().filter(|c| c.done || !self.issues(c).any()).count();
                 ui.label(RichText::new(format!("{} cards • {ready} ready • {total} to print", cards.len())).weak());

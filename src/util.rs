@@ -120,7 +120,7 @@ impl Issues {
 
 pub fn issues(card: &Card, art_exists: bool, small_text: bool) -> Issues {
     Issues {
-        art: !art_exists && card.frame != "dungeon",
+        art: !art_exists && crate::render::art_box(card).2 > 0.0,
         flavor: !card.original_flavor.trim().is_empty() && card.flavor_text.trim() == card.original_flavor.trim(),
         name: !card.original_name.is_empty() && card.name.trim().to_lowercase() == card.original_name.trim().to_lowercase(),
         text: small_text,
@@ -185,5 +185,120 @@ pub fn type_matches(filter: &str, c: &crate::model::Card) -> bool {
         "Token" => c.is_token(),
         "Not a token" => !c.is_token(),
         t => card_types(c).split_whitespace().any(|w| w == t),
+    }
+}
+
+/// Make tokens two-sided. `ids` are the tokens to use (in list order).
+/// `same`: each token gets a copy of itself on the back. Otherwise copies are paired with
+/// other tokens (the first half of all copies on the fronts, the second half on the backs),
+/// so the same token rarely ends up on both sides. A leftover odd copy stays one-sided.
+/// Returns the new card list and a short description of each pairing.
+pub fn pair_tokens(cards: &[Card], ids: &[String], same: bool) -> (Vec<Card>, Vec<String>) {
+    let mut out: Vec<Card> = cards.to_vec();
+    let mut summary = vec![];
+    let use_ids: Vec<String> = cards.iter().filter(|c| ids.contains(&c.id) && !c.back_only && c.back.is_empty() && c.copies > 0).map(|c| c.id.clone()).collect();
+    if use_ids.is_empty() {
+        return (out, summary);
+    }
+    let name_of = |id: &str| cards.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+    // one back-only copy of each token used as a back
+    let mut back_copy: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut new_backs: Vec<(String, Card)> = vec![]; // (insert after this id, card)
+    let mut make_back = |id: &str, out: &Vec<Card>| -> String {
+        if let Some(b) = back_copy.get(id) {
+            return b.clone();
+        }
+        let src = out.iter().find(|c| c.id == id).unwrap();
+        let mut b = src.clone_new();
+        b.back_only = true;
+        b.back.clear();
+        b.copies = 1;
+        b.done = src.done;
+        let bid = b.id.clone();
+        back_copy.insert(id.to_string(), bid.clone());
+        new_backs.push((id.to_string(), b));
+        bid
+    };
+    // (front token, back token or None, count)
+    let mut pairs: Vec<(String, Option<String>, i64)> = vec![];
+    if same {
+        for id in &use_ids {
+            let n = cards.iter().find(|c| &c.id == id).map(|c| c.copies).unwrap_or(0);
+            pairs.push((id.clone(), Some(id.clone()), n));
+        }
+    } else {
+        let list: Vec<String> = use_ids.iter().flat_map(|id| std::iter::repeat_n(id.clone(), cards.iter().find(|c| &c.id == id).map(|c| c.copies.max(0) as usize).unwrap_or(0))).collect();
+        let fronts_n = list.len().div_ceil(2);
+        let (fronts, backs) = list.split_at(fronts_n);
+        for (i, f) in fronts.iter().enumerate() {
+            let b = backs.get(i).cloned();
+            match pairs.iter_mut().find(|p| &p.0 == f && p.1 == b) {
+                Some(p) => p.2 += 1,
+                None => pairs.push((f.clone(), b, 1)),
+            }
+        }
+    }
+    // build the fronts: the original card takes its first pairing, clones take the others
+    let mut used_original: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut extra_fronts: Vec<(String, Card)> = vec![];
+    for (f, b, n) in &pairs {
+        let bid = b.as_ref().map(|b| make_back(b, &out));
+        summary.push(match b {
+            Some(b) => format!("{n}× {}  ↻  {}", name_of(f), name_of(b)),
+            None => format!("{n}× {}  (one-sided, odd one out)", name_of(f)),
+        });
+        if used_original.insert(f.clone()) {
+            if let Some(c) = out.iter_mut().find(|c| &c.id == f) {
+                c.copies = *n;
+                c.back = bid.unwrap_or_default();
+            }
+        } else {
+            let src = out.iter().find(|c| &c.id == f).unwrap();
+            let mut c = src.clone_new();
+            c.copies = *n;
+            c.back = bid.unwrap_or_default();
+            extra_fronts.push((f.clone(), c));
+        }
+    }
+    for (after, c) in extra_fronts.into_iter().chain(new_backs) {
+        let pos = out.iter().rposition(|x| x.id == after).map(|p| p + 1).unwrap_or(out.len());
+        out.insert(pos, c);
+    }
+    // tokens whose copies all went to the back side: their back copy replaces them
+    out.retain(|c| !(use_ids.contains(&c.id) && !used_original.contains(&c.id)));
+    (out, summary)
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+    fn tok(name: &str, n: i64) -> Card {
+        Card { name: name.into(), token: true, copies: n, ..Default::default() }
+    }
+    fn count(out: &[Card]) -> (i64, i64) {
+        let fronts: i64 = out.iter().filter(|c| !c.back_only).map(|c| c.copies).sum();
+        let backed: i64 = out.iter().filter(|c| !c.back_only && !c.back.is_empty()).map(|c| c.copies).sum();
+        (fronts, backed)
+    }
+    #[test]
+    fn different() {
+        let cards = vec![tok("Ogre", 4), tok("Wall", 3), tok("Spirit", 2)];
+        let ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
+        let (out, sum) = pair_tokens(&cards, &ids, false);
+        // 9 token faces -> 5 physical cards, 4 of them two-sided
+        assert_eq!(count(&out), (5, 4), "{sum:?}");
+        for c in out.iter().filter(|c| !c.back.is_empty()) {
+            let b = out.iter().find(|x| x.id == c.back).unwrap();
+            assert!(b.back_only);
+            assert_ne!(b.name, c.name, "{sum:?}");
+        }
+    }
+    #[test]
+    fn same() {
+        let cards = vec![tok("Ogre", 4), tok("Wall", 3)];
+        let ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
+        let (out, _) = pair_tokens(&cards, &ids, true);
+        assert_eq!(count(&out), (7, 7));
+        assert_eq!(out.len(), 4);
     }
 }

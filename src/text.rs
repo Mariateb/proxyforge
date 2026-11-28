@@ -539,7 +539,10 @@ pub fn fit(runs: &[Run], max_width: f32, height: f32, start: f32, minimum: f32) 
 }
 
 pub fn draw_lines(img: &mut Img, lines: &[Line], bx: f32, by: f32, bw: f32, bh: f32, size: f32, center: bool) {
-    let rgba = [0, 0, 0, 255];
+    draw_lines_ink(img, lines, bx, by, bw, bh, size, center, [0, 0, 0, 255]);
+}
+
+pub fn draw_lines_ink(img: &mut Img, lines: &[Line], bx: f32, by: f32, bw: f32, bh: f32, size: f32, center: bool, rgba: [u8; 4]) {
     let th = total_height(lines);
     let mut y = by + (bh - th) / 2.0;
     let sym_h = ((size * SYM_SCALE) as u32).max(2);

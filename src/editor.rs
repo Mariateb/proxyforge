@@ -64,7 +64,40 @@ enum Action {
     Flavor,
     ChooseSymbol,
     Symbol(String),
+    /// Put this card (by id, "" = none) on the back of the current one.
+    SetBack(String),
+    NewBack,
+    Goto(String),
 }
+
+/// What the "Back side" section needs to know about the other cards.
+pub struct BackInfo {
+    /// (id, label) of every other card, for the back side list.
+    others: Vec<(String, String)>,
+    /// Cards that have this one on their back.
+    fronts: Vec<(String, String)>,
+}
+
+fn card_label(c: &Card) -> String {
+    if c.original_name.trim().is_empty() || c.original_name == c.name { c.name.clone() } else { format!("{} ({})", c.name, c.original_name) }
+}
+
+pub const TRANSFORM_ICONS: [(&str, &str); 14] = [
+    ("", "None"),
+    ("sun", "Sun (transforming front)"),
+    ("moon", "Moon (transformed back)"),
+    ("modal_front", "Modal double-faced, front"),
+    ("modal_back", "Modal double-faced, back"),
+    ("triangle_front", "Triangle, front"),
+    ("triangle_back", "Triangle, back"),
+    ("moon2", "Crescent moon"),
+    ("meld", "Meld"),
+    ("lesson", "Lesson"),
+    ("creature", "Creature"),
+    ("planeswalker", "Planeswalker"),
+    ("land", "Land"),
+    ("enchantment", "Enchantment"),
+];
 
 pub fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     let v = ui.visuals();
@@ -189,11 +222,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let art_exists = app.art_exists(&c);
     let art_info = art_info(app, &c, art_exists);
     let tab = app.tab;
+    let backs = BackInfo {
+        others: app.project.cards.iter().filter(|x| x.id != c.id).map(|x| (x.id.clone(), card_label(x))).collect(),
+        fronts: app.project.cards.iter().filter(|x| x.back == c.id && x.id != c.id).map(|x| (x.id.clone(), card_label(x))).collect(),
+    };
     let st = &mut app.editor;
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("editor", tab as u8)).show(ui, |ui| {
         ui.add_space(4.0);
         match tab {
-            Tab::Card => card_tab(ui, st, &mut c, &mut actions),
+            Tab::Card => card_tab(ui, st, &mut c, &mut actions, &backs),
             Tab::Art => art_tab(ui, &mut c, &mut actions, art_exists, &art_info),
             Tab::Details => details_tab(ui, &mut c, &mut actions, &mut default_symbol),
         }
@@ -233,7 +270,7 @@ fn label_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>) {
+fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>, backs: &BackInfo) {
     section(ui, "Card", |ui| {
         grid(ui, "basics", |ui| {
             ui.label("Proxy name");
@@ -268,10 +305,11 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
         });
     });
     section(ui, "Frame", |ui| {
+        let sup = render::support(c);
         grid(ui, "frame", |ui| {
-            ui.label("Style");
+            ui.label("Look");
             egui::Grid::new("styles").spacing([2.0, 2.0]).show(ui, |ui| {
-                for (k, (v, t)) in [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("token", "Token"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")].into_iter().enumerate() {
+                for (k, (v, t)) in [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")].into_iter().enumerate() {
                     if ui.add(egui::Button::selectable(c.frame == v, t).min_size(egui::vec2(96.0, 26.0))).clicked() {
                         c.frame = v.into();
                     }
@@ -282,22 +320,76 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
             });
             ui.end_row();
             ui.label("Color");
-            color_choice(ui, "color", &mut c.color, false);
+            ui.add_enabled_ui(sup.color, |ui| color_choice(ui, "color", &mut c.color, false)).response.on_disabled_hover_text("The Monarch look has its own gold frame");
             ui.end_row();
             ui.label("Second color");
-            color_choice(ui, "color2", &mut c.color2, true).on_hover_text("For split two-color frames (hybrid cards, dual lands). Leave on (none) for one color.");
+            ui.add_enabled_ui(sup.color, |ui| {
+                color_choice(ui, "color2", &mut c.color2, true).on_hover_text("For split two-color frames (hybrid cards, dual lands). Leave on (none) for one color.");
+            });
             ui.end_row();
             ui.label("Options");
+            let na = "Not available with this look";
             egui::Grid::new("opts").spacing([16.0, 4.0]).show(ui, |ui| {
-                ui.checkbox(&mut c.legendary, "Legendary crown");
-                ui.checkbox(&mut c.borderless, "Borderless");
+                ui.checkbox(&mut c.token, "Token").on_hover_text("Token frame with a rounded art window and a centered name (on other looks: centered name)");
+                ui.checkbox(&mut c.borderless, "Borderless").on_hover_text("The art fills the whole card");
                 ui.end_row();
-                ui.checkbox(&mut c.land, "Land frame");
-                ui.checkbox(&mut c.big_symbol, "Big mana symbol");
+                ui.add_enabled(sup.crown, egui::Checkbox::new(&mut c.legendary, "Legendary crown")).on_disabled_hover_text(na);
+                ui.add_enabled(sup.land, egui::Checkbox::new(&mut c.land, "Land texture")).on_disabled_hover_text(na);
+                ui.end_row();
+                ui.add_enabled(sup.inverted, egui::Checkbox::new(&mut c.inverted, "Back-face colors")).on_hover_text("Darker frame with white text, like the back of transforming cards").on_disabled_hover_text(na);
+                ui.add_enabled(sup.big_symbol, egui::Checkbox::new(&mut c.big_symbol, "Big mana symbol")).on_hover_text("A large mana symbol in the text box, like basic lands").on_disabled_hover_text(na);
                 ui.end_row();
             });
             ui.end_row();
+            ui.label("Transform icon");
+            ui.add_enabled_ui(sup.icon, |ui| {
+                let cur = TRANSFORM_ICONS.iter().find(|(k, _)| *k == c.transform_icon).map(|(_, n)| *n).unwrap_or("None");
+                egui::ComboBox::from_id_salt("ticon").width(230.0).selected_text(cur).show_ui(ui, |ui| {
+                    for (k, n) in TRANSFORM_ICONS {
+                        ui.selectable_value(&mut c.transform_icon, k.to_string(), n);
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text(na);
+            ui.end_row();
         });
+    });
+    section(ui, "Back side", |ui| {
+        if !backs.fronts.is_empty() {
+            for (fid, label) in &backs.fronts {
+                ui.horizontal(|ui| {
+                    ui.label(format!("↻ This is the back of {label}"));
+                    if ui.small_button("Go to front").clicked() {
+                        actions.push(Action::Goto(fid.clone()));
+                    }
+                });
+            }
+            ui.checkbox(&mut c.back_only, "Only print it as a back").on_hover_text("Untick to also print this card on its own");
+            ui.add_space(4.0);
+        }
+        let cur = backs.others.iter().find(|(id, _)| *id == c.back).map(|(_, l)| l.clone());
+        ui.horizontal(|ui| {
+            ui.label("On the back");
+            egui::ComboBox::from_id_salt("backof").width(190.0).selected_text(cur.clone().unwrap_or_else(|| "Nothing (common card back)".into())).show_ui(ui, |ui| {
+                if ui.selectable_label(cur.is_none(), "Nothing (common card back)").clicked() {
+                    actions.push(Action::SetBack(String::new()));
+                }
+                for (id, label) in &backs.others {
+                    if ui.selectable_label(*id == c.back, label).clicked() {
+                        actions.push(Action::SetBack(id.clone()));
+                    }
+                }
+            });
+            if cur.is_some() {
+                if ui.button("Go to back").clicked() {
+                    actions.push(Action::Goto(c.back.clone()));
+                }
+            } else if ui.button("➕ New back").on_hover_text("Make a new card for the back of this one").clicked() {
+                actions.push(Action::NewBack);
+            }
+        });
+        hint(ui, "For double-faced cards and two-sided tokens. The back face prints on the back page, right behind this card (print double-sided).");
     });
     if c.is_planeswalker() {
         section(ui, "Abilities", |ui| {
@@ -604,7 +696,60 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str, a: Action) {
             }
         }
         Action::Symbol(s) => insert_symbol(app, ctx, id, &s),
+        Action::SetBack(b) => set_back(app, id, &b),
+        Action::NewBack => {
+            let Some(i) = app.idx(id) else { return };
+            let front = &app.project.cards[i];
+            let mut back = front.clone_new();
+            back.name = format!("{} (back)", front.name);
+            back.original_name.clear();
+            back.copies = 1;
+            back.back.clear();
+            back.back_only = true;
+            back.done = false;
+            back.art_path.clear();
+            back.crop = None;
+            back.mana_cost.clear();
+            if front.transform_icon == "sun" {
+                back.transform_icon = "moon".into();
+                if render::support(&back).inverted {
+                    back.inverted = true;
+                }
+            } else if front.transform_icon == "modal_front" {
+                back.transform_icon = "modal_back".into();
+            }
+            let bid = back.id.clone();
+            app.project.cards.insert(i + 1, back);
+            app.project.cards[i].back = bid.clone();
+            app.changed();
+            app.select(&bid);
+        }
+        Action::Goto(g) => {
+            if app.idx(&g).is_some() {
+                app.select(&g);
+                app.editor.scroll_to = Some(g);
+            }
+        }
     }
+}
+
+/// Link `back` (card id, or "" for none) as the back side of card `id`.
+pub fn set_back(app: &mut App, id: &str, back: &str) {
+    let Some(i) = app.idx(id) else { return };
+    let old = std::mem::take(&mut app.project.cards[i].back);
+    if !back.is_empty() && back != id {
+        app.project.cards[i].back = back.to_string();
+        if let Some(j) = app.idx(back) {
+            app.project.cards[j].back_only = true;
+        }
+    }
+    // a card no longer used as anyone's back prints on its own again
+    if !old.is_empty() && old != back && !app.project.cards.iter().any(|c| c.back == old) {
+        if let Some(j) = app.idx(&old) {
+            app.project.cards[j].back_only = false;
+        }
+    }
+    app.changed();
 }
 
 // ---- drag / zoom the art on the preview ------------------------------------------------------

@@ -77,7 +77,10 @@ pub struct Card {
     pub show_original_name: bool,
     pub mana_cost: String,
     pub type_line: String,
-    pub frame: String, // normal | planeswalker | token | designation
+    /// The frame look: normal | planeswalker | saga | dungeon | designation (Monarch).
+    pub frame: String,
+    /// Token touches on any look: token frame (rounded art window), centered gold name.
+    pub token: bool,
     pub borderless: bool,
     pub big_symbol: bool,
     pub color: String,
@@ -110,6 +113,14 @@ pub struct Card {
     pub face: i64,
     pub original_flavor: String,
     pub done: bool,
+    /// Id of the card printed on the back of this one (double-faced cards, two-sided tokens).
+    pub back: String,
+    /// Only printed as another card's back, never on its own.
+    pub back_only: bool,
+    /// Darker "back face" colors (like the back of transforming cards).
+    pub inverted: bool,
+    /// Transform icon in the title bar: "" | sun | moon | modal_front | modal_back | triangle_front | triangle_back ...
+    pub transform_icon: String,
 }
 
 impl Default for Card {
@@ -154,6 +165,11 @@ impl Default for Card {
             face: 0,
             original_flavor: String::new(),
             done: false,
+            token: false,
+            back: String::new(),
+            back_only: false,
+            inverted: false,
+            transform_icon: String::new(),
         }
     }
 }
@@ -176,12 +192,16 @@ impl Card {
         if self.frame.is_empty() {
             self.frame = "normal".into();
         }
+        if self.frame == "token" {
+            self.frame = "normal".into();
+            self.token = true;
+        }
         if self.id.is_empty() {
             self.id = new_id();
         }
     }
     pub fn is_token(&self) -> bool {
-        self.frame == "token" || self.frame == "designation" || self.type_line.to_lowercase().contains("token") || self.rarity == "T"
+        self.token || self.frame == "designation" || self.type_line.to_lowercase().contains("token") || self.rarity == "T"
     }
 }
 

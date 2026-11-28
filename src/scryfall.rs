@@ -496,8 +496,17 @@ pub fn to_card(sc: &Value, english: Option<&Value>, replace_name: bool, face_ind
         c.rarity = "T".into();
     } else if en_type.contains("Token") || layout == "token" || layout == "double_faced_token" {
         c.rarity = "T".into();
-        if c.frame != "planeswalker" {
-            c.frame = "token".into();
+        c.token = true;
+    }
+    // double-faced cards: transform icons, darker back face
+    if faces(sc).len() > 1 {
+        match layout {
+            "transform" => {
+                c.transform_icon = if face_index == 0 { "sun" } else { "moon" }.into();
+                c.inverted = face_index > 0;
+            }
+            "modal_dfc" => c.transform_icon = if face_index == 0 { "modal_front" } else { "modal_back" }.into(),
+            _ => {}
         }
     }
     if en_type.contains("Dungeon") {
@@ -507,7 +516,7 @@ pub fn to_card(sc: &Value, english: Option<&Value>, replace_name: bool, face_ind
     } else if en_type.contains("Saga") && c.frame == "normal" {
         c.frame = "saga".into();
     }
-    if sc["border_color"].as_str() == Some("borderless") && (c.frame == "normal" || c.frame == "planeswalker") {
+    if sc["border_color"].as_str() == Some("borderless") {
         c.borderless = true;
     }
     c.big_symbol = en_type.contains("Basic") && en_type.contains("Land");

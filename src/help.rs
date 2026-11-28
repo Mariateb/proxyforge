@@ -77,7 +77,13 @@ Dungeons have no art.",
     ),
     (
         "Frames, colors & special cards",
-        "Frame styles: Normal, Planeswalker, Token, Saga, Dungeon, Monarch.
+        "Pick a look (Normal, Planeswalker, Saga, Dungeon, Monarch), then mix any options on top:
+   • Token: token frame with a rounded art window and a centered name.
+   • Borderless: the art fills the whole card, on every look.
+   • Legendary crown, Land texture, Big mana symbol.
+   • Back-face colors: darker frame with white text, like the back of transforming cards.
+   • Transform icon: sun, moon, modal triangles and more, in a circle at the start of the title.
+Options that don't fit a look are greyed out.
 
 Colors
    Pick a color for each of the two color slots. Two different colors make a two-color frame.
@@ -109,17 +115,29 @@ Settings
    • Cut marks: lines from the page edge to each card edge, plus a small cross where four cards meet.
    • Sheet background: the color around the cards and in their rounded corners.
      Black (with white marks) hides small cutting errors best.
-   • Preview pages… shows the sheets before saving.
+   • The preview on the right updates as you change settings; click it to enlarge.
 
 Cards print the wrong size?
    Use Printer calibration in the Export window: print the test page, measure it with a ruler,
    type what you measured, and every card is corrected.",
     ),
     (
-        "Card backs (double-sided)",
-        "In the Export window, under Card backs, tick \"Add a page of card backs\" and choose your back image.
+        "Card backs & double-faced cards",
+        "Double-faced cards
+   In the Card tab, under Back side, pick which card goes on the back, or click New back face.
+   The back face only prints behind its front (↻ in the list marks a card with a back,
+   ↪ marks a back face). Under the preview, \"Show the back\" flips between the two.
+   Cards imported from Scryfall with two faces are linked like this automatically.
 
-Each page of cards is followed by a page of backs, mirrored so each back lands behind its card.
+Two-sided tokens
+   Card > Make tokens two-sided… puts tokens back to back: different tokens together to save
+   paper, or the same token on both sides.
+
+Common card back
+   In the Export window, under Backs, tick the common back and choose an image.
+   It goes behind every card that has no back face of its own.
+
+Each sheet is followed by its back page, mirrored so each back lands behind its card.
 Print double-sided and flip on the LONG edge.
 
 If backs come out shifted, check your printer's duplex settings and print one test sheet first.",

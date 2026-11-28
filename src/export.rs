@@ -34,8 +34,35 @@ pub fn safe_filename(name: &str) -> String {
     if s.is_empty() { "card".into() } else { s }
 }
 
+/// Every printed front, repeated by its copies. Cards that only exist as another card's
+/// back face are left out (they print behind their front).
 pub fn expand(cards: &[Card]) -> Vec<&Card> {
-    cards.iter().flat_map(|c| std::iter::repeat_n(c, c.copies.max(0) as usize)).collect()
+    cards.iter().filter(|c| !c.back_only).flat_map(|c| std::iter::repeat_n(c, c.copies.max(0) as usize)).collect()
+}
+
+/// The card printed on the back of `c`, if it has one.
+pub fn back_face<'a>(project: &'a Project, c: &Card) -> Option<&'a Card> {
+    if c.back.is_empty() || c.back == c.id {
+        return None;
+    }
+    project.cards.iter().find(|x| x.id == c.back)
+}
+
+/// Fronts plus the back faces they need, each once.
+fn distinct_with_backs<'a>(project: &'a Project, items: &[&'a Card]) -> Vec<&'a Card> {
+    let mut uniq: Vec<&Card> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for c in items {
+        if seen.insert(c.id.clone()) {
+            uniq.push(c);
+        }
+        if let Some(b) = back_face(project, c) {
+            if seen.insert(b.id.clone()) {
+                uniq.push(b);
+            }
+        }
+    }
+    uniq
 }
 
 /// Where the cards go on a page (mm, origin top-left).
@@ -271,14 +298,8 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
     let dpi = dpi_for_scale(scale);
     let bleed_px = (g.bleed / 25.4 * dpi).round() as u32;
     let items = expand(cards);
-    // render each distinct card once, in parallel
-    let mut uniq: Vec<&Card> = vec![];
-    let mut seen = std::collections::HashSet::new();
-    for c in &items {
-        if seen.insert(c.id.clone()) {
-            uniq.push(c);
-        }
-    }
+    // render each distinct card (and back face) once, in parallel
+    let uniq = distinct_with_backs(project, &items);
     let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, default_symbol: st.default_set_symbol, art_max: None, folder: project.folder() };
     let done = progress.unwrap_or_default();
     let rendered: Vec<(String, u32, u32, Vec<u8>)> = uniq
@@ -306,8 +327,13 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
     };
     let back_dpi = dpi.min(300.0);
     let mut back_jpeg: Option<(u32, u32, Vec<u8>)> = None;
+    let rendered_by_id: HashMap<&str, (u32, u32, &Vec<u8>)> = rendered.iter().map(|(id, w, h, d)| (id.as_str(), (*w, *h, d))).collect();
+    let front_ids: std::collections::HashSet<&str> = items.iter().map(|c| c.id.as_str()).collect();
     let mut img_ids: HashMap<String, usize> = HashMap::new();
     for (id, w, h, data) in &rendered {
+        if !front_ids.contains(id.as_str()) {
+            continue;
+        }
         let oid = pdf.add(Pdf::stream(&format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"), data));
         img_ids.insert(id.clone(), oid);
     }
@@ -315,6 +341,7 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
     let (cw, ch) = ((CARD_W_MM + 2.0 * g.bleed) * MM, (CARD_H_MM + 2.0 * g.bleed) * MM);
     let mut page_ids = vec![];
     let per = g.per_page();
+    let any_faces = items.iter().any(|c| back_face(project, c).is_some());
     let chunks: Vec<&[&Card]> = if items.is_empty() { vec![&[][..]] } else { items.chunks(per).collect() };
     for chunk in chunks {
         let mut ops = background_ops(st, pw, ph) + &calib_ops(st, pw, ph);
@@ -338,11 +365,12 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
         let page = pdf.add(format!("<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {pw:.3} {ph:.3}] /Resources << /XObject << {xobj}>> >> /Contents {content} 0 R >>").into_bytes());
         page_ids.push(page);
         // matching page of backs, mirrored left-right so each back lands behind its front
-        // when the sheet is printed double-sided and flipped on the long edge
-        if let Some(back) = &back_card {
-            // One separate image object per back (not one image reused 9 times, which some
-            // drivers drop, and not one huge page image, which some viewers print in bands).
-            if back_jpeg.is_none() {
+        // when the sheet is printed double-sided and flipped on the long edge.
+        // A card's own back face wins; otherwise the common card back (if turned on).
+        // when any sheet has backs, every sheet gets a back page (even an empty one) so the
+        // pages stay paired for double-sided printing
+        if back_card.is_some() || any_faces {
+            if let (Some(back), None) = (&back_card, &back_jpeg) {
                 let k = back_dpi / 25.4;
                 let (bw, bh) = (((CARD_W_MM + 2.0 * g.bleed) * k).round() as u32, ((CARD_H_MM + 2.0 * g.bleed) * k).round() as u32);
                 let (iw, ih) = (back.width() as f64, back.height() as f64);
@@ -353,13 +381,17 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
                 gfx::over(&mut card, &scaled, 0, 0);
                 back_jpeg = Some((bw, bh, jpeg(&card, 92)));
             }
-            let (bw, bh, data) = back_jpeg.as_ref().unwrap();
             let mut ops = background_ops(st, pw, ph) + &calib_ops(st, pw, ph);
             let mut ids = vec![];
-            for i in 0..chunk.len() {
+            for (i, c) in chunk.iter().enumerate() {
+                // One separate image object per back (not one image reused many times, which
+                // some drivers drop, and not one huge page image, which some viewers print in bands).
+                let img = match back_face(project, c) {
+                    Some(b) => rendered_by_id.get(b.id.as_str()).map(|(w, h, d)| (*w, *h, d.as_slice())),
+                    None => back_jpeg.as_ref().map(|(w, h, d)| (*w, *h, d.as_slice())),
+                };
+                let Some((bw, bh, data)) = img else { continue };
                 let bid = pdf.add(Pdf::stream(&format!("/Type /XObject /Subtype /Image /Width {bw} /Height {bh} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"), data));
-                // mirrored left-right so each back lands behind its front when the sheet
-                // is printed double-sided and flipped on the long edge
                 let (x0, y0) = g.slot(i);
                 let xm = g.w - x0 - CARD_W_MM;
                 let x = (xm - g.bleed) * MM;
@@ -536,7 +568,15 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Low-resolution pictures of the PDF pages (for the print preview).
-pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_pages: usize) -> Vec<Img> {
+/// A page picture for the print preview.
+pub struct PreviewPage {
+    pub img: Img,
+    /// A page of card backs (printed on the other side of the page before it).
+    pub back: bool,
+}
+
+/// Low-resolution pictures of the PDF pages (for the print preview), backs included.
+pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_pages: usize) -> Vec<PreviewPage> {
     let st = &project.settings;
     let g = Grid::new(st);
     let k = px_per_mm;
@@ -545,18 +585,25 @@ pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_page
     let scale = CARD_W_MM * k / BASE_W;
     let bleed_px = (g.bleed * k).round() as u32;
     let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, default_symbol: st.default_set_symbol, art_max: Some(900), folder: project.folder() };
-    let mut uniq: Vec<&Card> = vec![];
-    let mut seen = std::collections::HashSet::new();
-    for c in &items {
-        if seen.insert(c.id.clone()) {
-            uniq.push(c);
-        }
-    }
+    let uniq = distinct_with_backs(project, &items);
     let rendered: HashMap<String, Img> = uniq.par_iter().map(|c| (c.id.clone(), render::render(c, &opts).img)).collect();
+    let common_back: Option<Img> = if st.print_backs && !st.back_image.trim().is_empty() {
+        std::fs::read(project.resolve(&st.back_image)).ok().and_then(|b| gfx::decode(&b)).map(|img| {
+            let (bw, bh) = (((CARD_W_MM + 2.0 * g.bleed) * k).round() as u32, ((CARD_H_MM + 2.0 * g.bleed) * k).round() as u32);
+            let (iw, ih) = (img.width() as f64, img.height() as f64);
+            let want = bw as f64 / bh as f64;
+            let (cw0, ch0) = if iw / ih > want { (ih * want, ih) } else { (iw, iw / want) };
+            gfx::resize_region(&img, (iw - cw0) / 2.0, (ih - ch0) / 2.0, cw0, ch0, bw, bh)
+        })
+    } else {
+        None
+    };
+    let any_faces = items.iter().any(|c| back_face(project, c).is_some());
+    let bg = hex_rgb(&st.page_color, [255, 255, 255]);
+    let blank = || gfx::filled((g.w * k) as u32, (g.h * k) as u32, [bg[0], bg[1], bg[2], 255]);
     let mut pages = vec![];
     for chunk in items.chunks(g.per_page()) {
-        let bg = hex_rgb(&st.page_color, [255, 255, 255]);
-        let mut page = gfx::filled((g.w * k) as u32, (g.h * k) as u32, [bg[0], bg[1], bg[2], 255]);
+        let mut page = blank();
         for (i, c) in chunk.iter().enumerate() {
             let (x0, y0) = g.slot(i);
             gfx::over(&mut page, &rendered[&c.id], ((x0 - g.bleed) * k).round() as i32, ((y0 - g.bleed) * k).round() as i32);
@@ -567,7 +614,22 @@ pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_page
                 gfx::line(&mut page, x0 * k, y0 * k, x1 * k, y1 * k, 1.0, [cc[0], cc[1], cc[2], 255]);
             }
         }
-        pages.push(page);
+        pages.push(PreviewPage { img: page, back: false });
+        if st.print_backs || any_faces {
+            let mut page = blank();
+            for (i, c) in chunk.iter().enumerate() {
+                let im = match back_face(project, c) {
+                    Some(b) => rendered.get(&b.id),
+                    None => common_back.as_ref(),
+                };
+                if let Some(im) = im {
+                    let (x0, y0) = g.slot(i);
+                    let xm = g.w - x0 - CARD_W_MM;
+                    gfx::over(&mut page, im, ((xm - g.bleed) * k).round() as i32, ((y0 - g.bleed) * k).round() as i32);
+                }
+            }
+            pages.push(PreviewPage { img: page, back: true });
+        }
     }
     pages
 }

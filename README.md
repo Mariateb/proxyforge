@@ -10,10 +10,13 @@ then print them on sheets ready to cut.
 - Start cards from Scryfall: search a card, or import a whole decklist (tokens included).
 - Your own name on the card, with the real card's name in a small banner if you want it.
 - Drop an image on the window for the art; drag and scroll to place it, or crop precisely.
-- Frames: normal, planeswalker (3 and 4 abilities), token, saga, dungeon, monarch,
-  borderless; any color, two-color frames and custom hex colors.
-- Print-ready PDF with cards at exactly 63 × 88 mm: bleed, gaps, cut marks,
-  sheet background color, card backs for double-sided printing, printer calibration.
+- Frame looks: normal, planeswalker (3 and 4 abilities), saga, dungeon, monarch, with options
+  that combine freely: token, borderless, legendary crown, land texture, back-face colors,
+  transform icons, big mana symbol. Any color, two-color frames and custom hex colors.
+- Double-faced cards: put any card on the back of another; two-faced Scryfall cards are linked
+  automatically, and tokens can be made two-sided in one click.
+- Print-ready PDF with cards at exactly 63 × 88 mm and a live preview: bleed, gaps, cut marks,
+  sheet background color, back faces and card backs for double-sided printing, printer calibration.
 - Updates itself: when a new version is out, click **Update now**.
 - Help built in (F1).
 

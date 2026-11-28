@@ -15,7 +15,7 @@ use std::sync::{Arc, atomic::AtomicUsize};
 
 impl Dialogs {
     pub fn any_open(&self) -> bool {
-        self.crop.is_some() || self.search.is_some() || self.decklist.is_some() || self.export.is_some() || self.pages.is_some() || self.bulk_art.is_some() || self.bulk_edit.is_some() || self.flavor.is_some()
+        self.crop.is_some() || self.search.is_some() || self.decklist.is_some() || self.export.is_some() || self.pages.is_some() || self.bulk_art.is_some() || self.bulk_edit.is_some() || self.flavor.is_some() || self.tokens.is_some()
     }
 }
 
@@ -33,6 +33,7 @@ pub struct Dialogs {
     pub bulk_art: Option<BulkArtDlg>,
     pub bulk_edit: Option<BulkEditDlg>,
     pub flavor: Option<FlavorDlg>,
+    pub tokens: Option<TokenPairDlg>,
 }
 
 fn texture(ctx: &egui::Context, name: &str, img: &gfx::Img) -> TextureHandle {
@@ -372,8 +373,10 @@ pub fn fill_result(app: &mut App, r: Result<(Value, Option<Value>), String>, rep
     }
     let new = scryfall::to_card(&cj, en_ref, true, 0);
     if !replace && scryfall::faces(en_ref.unwrap_or(&cj)).len() > 1 {
-        let front = app.defaults(new, true);
-        let back = app.defaults(scryfall::to_card(&cj, en_ref, true, 1), true);
+        let mut front = app.defaults(new, true);
+        let mut back = app.defaults(scryfall::to_card(&cj, en_ref, true, 1), true);
+        front.back = back.id.clone();
+        back.back_only = true;
         let (fid, bid) = (front.id.clone(), back.id.clone());
         app.add_card(front);
         let pos = app.idx(&fid).map(|i| i + 1).unwrap_or(app.project.cards.len());
@@ -570,8 +573,9 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool) -> bool {
             }
         }
         todo.sort_by_key(|t| t.3);
-        let mut cards = vec![];
+        let mut cards: Vec<Card> = vec![];
         for (qty, sc, proxy, _) in todo {
+            let first = cards.len();
             done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let loc = if lang != "en" { scryfall::localized(&sc, &lang) } else { None };
             let pnames: Vec<String> = proxy.split("//").map(|x| x.trim().to_string()).collect();
@@ -592,6 +596,14 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool) -> bool {
                     }
                 }
                 cards.push(card);
+            }
+            // the second face goes on the back of the first
+            if cards.len() - first >= 2 {
+                let bid = cards[first + 1].id.clone();
+                cards[first].back = bid;
+                for c in &mut cards[first + 1..] {
+                    c.back_only = true;
+                }
             }
         }
         JobResult::Imported { cards, missing }
@@ -649,9 +661,15 @@ pub struct ExportDlg {
     corners: usize,
     selected: bool,
     st: model::ProjectSettings,
+    // live preview of the sheets
+    preview: Vec<(TextureHandle, bool)>,
+    preview_key: String,
+    preview_job: Option<(String, std::sync::mpsc::Receiver<Vec<export::PreviewPage>>)>,
+    page: usize,
+    back_thumb: Option<(String, TextureHandle)>,
 }
 
-const CORNERS: [&str; 3] = ["black", "transparent", "square"];
+const CORNERS: [&str; 3] = ["Black corners", "Transparent corners", "Square (no rounding)"];
 
 pub fn open_export(app: &mut App) {
     if app.project.cards.is_empty() {
@@ -667,7 +685,17 @@ pub fn open_export(app: &mut App) {
 }
 
 pub fn open_export_now(app: &mut App) {
-    app.dialogs.export = Some(ExportDlg { pdf: true, corners: 0, selected: false, st: app.project.settings.clone() });
+    app.dialogs.export = Some(ExportDlg {
+        pdf: true,
+        corners: 0,
+        selected: false,
+        st: app.project.settings.clone(),
+        preview: vec![],
+        preview_key: String::new(),
+        preview_job: None,
+        page: 0,
+        back_thumb: None,
+    });
 }
 
 fn store_settings(app: &mut App, st: &model::ProjectSettings) {
@@ -678,7 +706,15 @@ fn store_settings(app: &mut App, st: &model::ProjectSettings) {
 }
 
 fn export_cards(app: &App, selected: bool) -> Vec<Card> {
-    if selected { app.selected_cards() } else { app.project.cards.clone() }
+    if selected {
+        // a selected front brings its back face along
+        let mut v = app.selected_cards();
+        let backs: Vec<Card> = v.iter().filter_map(|c| export::back_face(&app.project, c).cloned()).filter(|b| !v.iter().any(|x| x.id == b.id)).collect();
+        v.extend(backs);
+        v
+    } else {
+        app.project.cards.clone()
+    }
 }
 
 fn run_export(app: &mut App, d: &ExportDlg) -> bool {
@@ -714,147 +750,382 @@ fn run_export(app: &mut App, d: &ExportDlg) -> bool {
     true
 }
 
+/// A big two-way switch (segmented control).
+fn segmented(ui: &mut egui::Ui, value: &mut bool, a: &str, b: &str) {
+    let v = ui.visuals().clone();
+    let accent = v.hyperlink_color;
+    egui::Frame::new().fill(v.extreme_bg_color).corner_radius(9).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (on, label) in [(true, a), (false, b)] {
+                let sel = *value == on;
+                let text = if sel { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label) };
+                let btn = egui::Button::new(text).fill(if sel { accent } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(7).min_size(Vec2::new(170.0, 30.0));
+                if ui.add(btn).clicked() {
+                    *value = on;
+                }
+            }
+        });
+    });
+}
+
+fn swatch(ui: &mut egui::Ui, fill: Color32, ring: Color32, selected: bool, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 9.0, fill);
+    p.circle_stroke(rect.center(), 9.0, Stroke::new(1.0, ring));
+    if selected {
+        p.circle_stroke(rect.center(), 11.0, Stroke::new(2.0, ui.visuals().hyperlink_color));
+    }
+    resp.on_hover_text(tip).clicked()
+}
+
+fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(150.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(150.0);
+            ui.label(label);
+        });
+        add(ui);
+    });
+    ui.add_space(4.0);
+}
+
+fn export_preview_key(app: &App, d: &ExportDlg) -> String {
+    format!("{}|{}|{}|{}", serde_json::to_string(&d.st).unwrap_or_default(), d.selected, d.pdf, app.project.cards.len())
+}
+
 fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
     let mut open = true;
     let mut close = false;
-    let n_all: i64 = app.project.cards.iter().map(|c| c.copies.max(0)).sum();
+    let fronts: i64 = app.project.cards.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
+    let with_faces = app.project.cards.iter().filter(|c| !c.back_only && export::back_face(&app.project, c).is_some()).count();
     let n_sel = app.selected.len();
-    window(ctx, "Export for printing").open(&mut open).resizable(false).default_width(440.0).show(ctx, |ui| {
-        ui.radio_value(&mut d.pdf, true, "Print-ready PDF (cards at 63 × 88 mm)");
-        ui.radio_value(&mut d.pdf, false, "One PNG image per card");
-        ui.separator();
-        egui::Grid::new("exp").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-            let st = &mut d.st;
-            ui.label("Page size");
-            ui.add_enabled_ui(d.pdf, |ui| {
-                egui::ComboBox::from_id_salt("page").width(160.0).selected_text(st.page_size.clone()).show_ui(ui, |ui| {
-                    for p in export::PAGE_SIZES {
-                        ui.selectable_value(&mut st.page_size, p.to_string(), p);
-                    }
+    if n_sel == 0 {
+        d.selected = false;
+    }
+    // live preview: re-render the sheets when a setting changes
+    if d.pdf {
+        let key = export_preview_key(app, d);
+        if let Some((k, rx)) = &d.preview_job {
+            if let Ok(pages) = rx.try_recv() {
+                d.preview = pages.iter().enumerate().map(|(i, p)| (texture(ctx, &format!("xprev{i}"), &p.img), p.back)).collect();
+                d.preview_key = k.clone();
+                d.page = d.page.min(d.preview.len().saturating_sub(1));
+                d.preview_job = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+        if d.preview_job.is_none() && d.preview_key != key {
+            let mut project = app.project.clone();
+            project.settings = d.st.clone();
+            let cards = export_cards(app, d.selected);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(export::preview_pages(&project, &cards, 2.4, 4));
+            });
+            d.preview_job = Some((key, rx));
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+    let mut test_page = false;
+    let mut enlarge = false;
+    window(ctx, "Export for printing").open(&mut open).resizable(false).fixed_size([940.0, 600.0]).show(ctx, |ui| {
+        // ---- top bar: format and which cards
+        ui.horizontal(|ui| {
+            segmented(ui, &mut d.pdf, "📄  PDF sheets to print", "🖼  One PNG per card");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(n_sel > 0, |ui| {
+                    ui.radio_value(&mut d.selected, true, format!("Selected ({n_sel})"));
                 });
+                ui.radio_value(&mut d.selected, false, format!("All cards ({fronts})"));
+                ui.label(RichText::new("Print").weak());
             });
-            ui.end_row();
-            ui.label("Bleed (mm)");
-            ui.add(egui::DragValue::new(&mut st.bleed_mm).range(0.0..=5.0).speed(0.05).fixed_decimals(1));
-            ui.end_row();
-            ui.label("Gap between cards (mm)");
-            ui.add_enabled(d.pdf, egui::DragValue::new(&mut st.gap_mm).range(0.0..=10.0).speed(0.05).fixed_decimals(1));
-            ui.end_row();
-            ui.label("Quality");
-            egui::ComboBox::from_id_salt("q").width(160.0).selected_text(format!("{} (~{:.0} dpi)", st.export_scale, export::dpi_for_scale(st.export_scale as f32))).show_ui(ui, |ui| {
-                for q in [2i64, 3, 4] {
-                    ui.selectable_value(&mut st.export_scale, q, format!("{q} (~{:.0} dpi)", export::dpi_for_scale(q as f32)));
-                }
-            });
-            ui.end_row();
-            ui.label("Cut marks");
-            ui.add_enabled_ui(d.pdf, |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut st.cut_marks, "");
-                    ui.add_enabled_ui(st.cut_marks, |ui| sheet_color(ui, &mut st.cut_color, [0, 0, 0], "Color of the cut marks"));
-                });
-            });
-            ui.end_row();
-            ui.label("Sheet background");
-            ui.add_enabled_ui(d.pdf, |ui| {
-                ui.horizontal(|ui| {
-                    sheet_color(ui, &mut st.page_color, [255, 255, 255], "Color of the paper around and between the cards");
-                    for (name, bg, cut) in [("White", "#FFFFFF", "#000000"), ("Black", "#000000", "#FFFFFF")] {
-                        if ui.small_button(name).on_hover_text(format!("{name} sheet with {} cut marks", if cut == "#000000" { "black" } else { "white" })).clicked() {
-                            st.page_color = bg.into();
-                            st.cut_color = cut.into();
-                        }
-                    }
-                });
-            });
-            ui.end_row();
-            ui.label("PNG corners");
-            ui.add_enabled_ui(!d.pdf, |ui| {
-                egui::ComboBox::from_id_salt("corners").width(160.0).selected_text(CORNERS[d.corners]).show_ui(ui, |ui| {
-                    for (k, c) in CORNERS.iter().enumerate() {
-                        ui.selectable_value(&mut d.corners, k, *c);
-                    }
-                });
-            });
-            ui.end_row();
         });
-        ui.separator();
-        ui.radio_value(&mut d.selected, false, format!("All cards ({n_all} with copies)"));
-        ui.add_enabled(n_sel > 0, egui::RadioButton::new(d.selected, format!("Selected cards ({n_sel})"))).clicked().then(|| d.selected = true);
-        ui.add_space(8.0);
-        if d.pdf {
-            section(ui, "Card backs (optional)", |ui| {
-                ui.checkbox(&mut d.st.print_backs, "Add a page of card backs after each page");
-                ui.add_enabled_ui(d.st.print_backs, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Back image");
-                        let name = Path::new(&d.st.back_image).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "none chosen".into());
-                        ui.label(RichText::new(name).weak());
-                        if ui.button("Choose\u{2026}").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().set_title("Card back image").add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
-                                d.st.back_image = app.project.import_art(&p);
-                            }
+        ui.add_space(10.0);
+        ui.horizontal_top(|ui| {
+            // ---- left: settings
+            ui.vertical(|ui| {
+                ui.set_width(430.0);
+                egui::ScrollArea::vertical().id_salt("xset").max_height(470.0).auto_shrink([false, false]).show(ui, |ui| {
+                    let st = &mut d.st;
+                    section(ui, if d.pdf { "Paper & quality" } else { "Quality" }, |ui| {
+                        if d.pdf {
+                            row(ui, "Page size", |ui| {
+                                egui::ComboBox::from_id_salt("page").width(170.0).selected_text(st.page_size.clone()).show_ui(ui, |ui| {
+                                    for p in export::PAGE_SIZES {
+                                        ui.selectable_value(&mut st.page_size, p.to_string(), p);
+                                    }
+                                });
+                            });
+                        }
+                        row(ui, "Quality", |ui| {
+                            egui::ComboBox::from_id_salt("q").width(170.0).selected_text(format!("{} (~{:.0} dpi)", ["", "", "Good", "High", "Very high"][st.export_scale.clamp(2, 4) as usize], export::dpi_for_scale(st.export_scale as f32))).show_ui(ui, |ui| {
+                                for (q, n) in [(2i64, "Good"), (3, "High"), (4, "Very high")] {
+                                    ui.selectable_value(&mut st.export_scale, q, format!("{n} (~{:.0} dpi)", export::dpi_for_scale(q as f32)));
+                                }
+                            });
+                        });
+                        row(ui, "Bleed", |ui| {
+                            ui.add(egui::DragValue::new(&mut st.bleed_mm).range(0.0..=5.0).speed(0.05).fixed_decimals(1).suffix(" mm"));
+                            ui.label(RichText::new("extra edge, trimmed off").weak().small());
+                        });
+                        if d.pdf {
+                            row(ui, "Gap between cards", |ui| {
+                                ui.add(egui::DragValue::new(&mut st.gap_mm).range(0.0..=10.0).speed(0.05).fixed_decimals(1).suffix(" mm"));
+                            });
+                        } else {
+                            row(ui, "Corners", |ui| {
+                                egui::ComboBox::from_id_salt("corners").width(170.0).selected_text(CORNERS[d.corners]).show_ui(ui, |ui| {
+                                    for (k, c) in CORNERS.iter().enumerate() {
+                                        ui.selectable_value(&mut d.corners, k, *c);
+                                    }
+                                });
+                            });
                         }
                     });
-                    hint(ui, "Any card-sized picture works; it's cropped to card shape. Print double-sided and choose \u{201c}flip on long edge\u{201d} so each back lands behind its card.");
+                    if d.pdf {
+                        section(ui, "Cutting", |ui| {
+                            row(ui, "Sheet color", |ui| {
+                                let cur = model::parse_hex(&st.page_color).unwrap_or([255, 255, 255]);
+                                for (name, hex, cut) in [("White", "#FFFFFF", "#000000"), ("Light grey", "#D9D9D9", "#000000"), ("Black", "#000000", "#FFFFFF")] {
+                                    let c = model::parse_hex(hex).unwrap();
+                                    if swatch(ui, Color32::from_rgb(c[0], c[1], c[2]), Color32::from_gray(120), cur == c, &format!("{name} sheet")) {
+                                        st.page_color = hex.into();
+                                        st.cut_color = cut.into();
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                sheet_color(ui, &mut st.page_color, [255, 255, 255], "Any color for the paper around the cards and in their corners");
+                            });
+                            row(ui, "Cut marks", |ui| {
+                                ui.checkbox(&mut st.cut_marks, "");
+                                ui.add_enabled_ui(st.cut_marks, |ui| sheet_color(ui, &mut st.cut_color, [0, 0, 0], "Color of the cut marks"));
+                            });
+                            hint(ui, "Marks run from the page edge to each card edge, with a small cross where four cards meet. A black sheet hides small cutting mistakes best.");
+                        });
+                        section(ui, "Backs (double-sided printing)", |ui| {
+                            if with_faces > 0 {
+                                ui.label(format!("↻ {with_faces} card(s) have their own back face; it's printed behind them automatically."));
+                                ui.add_space(4.0);
+                            }
+                            ui.checkbox(&mut st.print_backs, if with_faces > 0 { "Common back for the other cards" } else { "Print a card back behind every card" });
+                            ui.add_enabled_ui(st.print_backs, |ui| {
+                                ui.horizontal(|ui| {
+                                    let has = !st.back_image.trim().is_empty();
+                                    if has {
+                                        let key = st.back_image.clone();
+                                        if d.back_thumb.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+                                            let img = std::fs::read(app.project.resolve(&key)).ok().and_then(|b| gfx::decode(&b)).map(|im| {
+                                                let h = 84u32;
+                                                let w = ((im.width() as f32 / im.height().max(1) as f32) * h as f32).round().max(1.0) as u32;
+                                                gfx::resize(&im, w, h)
+                                            });
+                                            d.back_thumb = img.map(|im| (key.clone(), texture(ctx, "backthumb", &im)));
+                                        }
+                                        if let Some((_, t)) = &d.back_thumb {
+                                            ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::new(60.0, 84.0)).corner_radius(4));
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        let name = Path::new(&st.back_image).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "No image chosen".into());
+                                        ui.label(RichText::new(name).weak());
+                                        if ui.button("Choose image…").clicked() {
+                                            if let Some(p) = rfd::FileDialog::new().set_title("Card back image").add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
+                                                st.back_image = app.project.import_art(&p);
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                            hint(ui, "Print double-sided and flip on the LONG edge: each back page is mirrored so backs land behind their cards.");
+                        });
+                        let calibrated = export::is_calibrated(st);
+                        egui::CollapsingHeader::new(RichText::new(if calibrated { "Printer calibration (on)" } else { "Printer calibration" }).strong()).id_salt("cal").show(ui, |ui| {
+                            hint(ui, "Cards printing slightly too big, too small or shifted? Print the test page at 100 %, measure it, and type what you measured.");
+                            egui::Grid::new("cal").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+                                for (v, label) in [(&mut st.cal_measured_w, "150 mm ruler measures"), (&mut st.cal_measured_h, "200 mm ruler measures"), (&mut st.cal_measured_left, "Left line is at"), (&mut st.cal_measured_top, "Top line is at")] {
+                                    ui.label(label);
+                                    ui.add(egui::DragValue::new(v).range(0.0..=300.0).speed(0.1).fixed_decimals(1));
+                                    ui.label("mm");
+                                    ui.end_row();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Print test page…").clicked() {
+                                    test_page = true;
+                                }
+                                if ui.button("Reset").clicked() {
+                                    st.cal_measured_w = 150.0;
+                                    st.cal_measured_h = 200.0;
+                                    st.cal_measured_left = 20.0;
+                                    st.cal_measured_top = 20.0;
+                                }
+                            });
+                        });
+                    }
                 });
             });
-        }
-        let mut test_page = false;
-        section(ui, "Printer calibration (optional)", |ui| {
-            hint(ui, "Print the test page at 100 %, measure it, and type what you measured. ProxyForge then corrects the size and position of every card.");
-            egui::Grid::new("cal").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-                let st = &mut d.st;
-                for (v, label) in [(&mut st.cal_measured_w, "150 mm ruler measures"), (&mut st.cal_measured_h, "200 mm ruler measures"), (&mut st.cal_measured_left, "Left line is at"), (&mut st.cal_measured_top, "Top line is at")] {
-                    ui.label(label);
-                    ui.add(egui::DragValue::new(v).range(0.0..=300.0).speed(0.1).fixed_decimals(1));
-                    ui.label("mm");
-                    ui.end_row();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Print test page…").clicked() {
-                    test_page = true;
-                }
-                if ui.button("Reset").clicked() {
-                    d.st.cal_measured_w = 150.0;
-                    d.st.cal_measured_h = 200.0;
-                    d.st.cal_measured_left = 20.0;
-                    d.st.cal_measured_top = 20.0;
+            ui.add_space(12.0);
+            // ---- right: preview
+            ui.vertical(|ui| {
+                let w = ui.available_width();
+                let h = 440.0;
+                let v = ui.visuals().clone();
+                egui::Frame::new().fill(if v.dark_mode { Color32::from_gray(22) } else { Color32::from_gray(228) }).corner_radius(10).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(w, h));
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+                    if !d.pdf {
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Each card is saved as its own PNG file,\nready for a print shop or for sharing.", egui::FontId::proportional(15.0), v.weak_text_color());
+                    } else if let Some((t, _)) = d.preview.get(d.page) {
+                        let sz = t.size_vec2();
+                        let k = ((h - 24.0) / sz.y).min((w - 24.0) / sz.x);
+                        let r = Rect::from_center_size(rect.center(), sz * k);
+                        ui.painter().rect_filled(r.translate(Vec2::new(0.0, 3.0)), 2.0, Color32::from_black_alpha(60));
+                        ui.painter().image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        if resp.on_hover_text("Click to enlarge").clicked() {
+                            enlarge = true;
+                        }
+                    } else {
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Preparing the preview…", egui::FontId::proportional(15.0), v.weak_text_color());
+                    }
+                    if d.pdf && d.preview_job.is_some() && !d.preview.is_empty() {
+                        ui.painter().text(rect.right_top() + Vec2::new(-10.0, 10.0), Align2::RIGHT_TOP, "updating…", egui::FontId::proportional(12.0), v.weak_text_color());
+                    }
+                });
+                if d.pdf {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let n = d.preview.len();
+                        if ui.add_enabled(d.page > 0, egui::Button::new("◀")).clicked() {
+                            d.page -= 1;
+                        }
+                        if ui.add_enabled(d.page + 1 < n, egui::Button::new("▶")).clicked() {
+                            d.page += 1;
+                        }
+                        if let Some((_, back)) = d.preview.get(d.page) {
+                            let sheet = d.preview[..=d.page].iter().filter(|(_, b)| !*b).count();
+                            ui.label(if *back { format!("Sheet {sheet} — back side") } else { format!("Sheet {sheet} — front") });
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!d.preview.is_empty(), egui::Button::new("🔍 Enlarge")).clicked() {
+                                enlarge = true;
+                            }
+                        });
+                    });
                 }
             });
         });
-        let info = if d.pdf {
-            let mut tmp = app.project.clone();
-            tmp.settings = d.st.clone();
-            format!("{}. Print at 100 % / actual size.", export::layout_info(&tmp.settings))
-        } else {
-            format!("~{:.0} dpi PNG files", export::dpi_for_scale(d.st.export_scale as f32))
-        };
-        ui.label(RichText::new(info).weak());
         ui.add_space(8.0);
-        let st = d.st.clone();
-        if test_page {
-            store_settings(app, &st);
-            if let Some(out) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("printer test page.pdf").save_file() {
-                match export::export_test_page(&app.project, &out) {
-                    Ok(()) => open_path(&out),
-                    Err(e) => app.message("Test page", e),
-                }
-            }
-        }
+        ui.separator();
+        // ---- footer
         ui.horizontal(|ui| {
-            if ui.add_enabled(d.pdf, egui::Button::new("Preview pages…")).clicked() {
-                store_settings(app, &st);
-                preview_pages(app, d.selected);
-            }
+            let info = if d.pdf {
+                let g = export::Grid::new(&d.st);
+                let cards: i64 = if d.selected { app.selected_cards().iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum() } else { fronts };
+                let sheets = (cards as usize).div_ceil(g.per_page().max(1));
+                format!("{cards} cards on {sheets} sheet(s), {} per sheet · ~{:.0} dpi · print at 100 % / actual size", g.per_page(), export::dpi_for_scale(d.st.export_scale as f32))
+            } else {
+                format!("~{:.0} dpi PNG files", export::dpi_for_scale(d.st.export_scale as f32))
+            };
+            ui.label(RichText::new(info).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let accent = ui.visuals().hyperlink_color;
-                if ui.add(egui::Button::new(RichText::new("Export…").strong().color(Color32::WHITE)).fill(accent)).clicked() {
+                let st = d.st.clone();
+                if ui.add(egui::Button::new(RichText::new(if d.pdf { "Save PDF…" } else { "Save PNGs…" }).strong().color(Color32::WHITE)).fill(accent).min_size(Vec2::new(110.0, 30.0))).clicked() {
                     store_settings(app, &st);
                     if run_export(app, d) {
                         close = true;
                     }
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(80.0, 30.0))).clicked() {
+                    store_settings(app, &st);
+                    close = true;
+                }
+            });
+        });
+    });
+    if test_page {
+        let st = d.st.clone();
+        store_settings(app, &st);
+        if let Some(out) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("printer test page.pdf").save_file() {
+            match export::export_test_page(&app.project, &out) {
+                Ok(()) => open_path(&out),
+                Err(e) => app.message("Test page", e),
+            }
+        }
+    }
+    if enlarge && !d.preview.is_empty() {
+        let st = d.st.clone();
+        store_settings(app, &st);
+        preview_pages(app, d.selected);
+    }
+    open && !close
+}
+
+// ============================================================================= two-sided tokens
+pub struct TokenPairDlg {
+    selected_only: bool,
+    same: bool,
+}
+
+pub fn open_token_pairs(app: &mut App) {
+    let any = app.project.cards.iter().any(|c| c.is_token() && !c.back_only && c.back.is_empty());
+    if !any {
+        app.message("Two-sided tokens", "There are no one-sided tokens in this project.\nTokens are cards with the Token option, or with \"Token\" in their type line.");
+        return;
+    }
+    let sel_tokens = app.project.cards.iter().filter(|c| app.selected.contains(&c.id) && c.is_token()).count();
+    app.dialogs.tokens = Some(TokenPairDlg { selected_only: sel_tokens > 1, same: false });
+}
+
+fn tokens_ui(app: &mut App, ctx: &egui::Context, d: &mut TokenPairDlg) -> bool {
+    let mut open = true;
+    let mut close = false;
+    let ids: Vec<String> = app.project.cards.iter().filter(|c| c.is_token() && !c.back_only && c.back.is_empty() && (!d.selected_only || app.selected.contains(&c.id))).map(|c| c.id.clone()).collect();
+    let n_sel = app.project.cards.iter().filter(|c| app.selected.contains(&c.id) && c.is_token() && !c.back_only && c.back.is_empty()).count();
+    let n_all = app.project.cards.iter().filter(|c| c.is_token() && !c.back_only && c.back.is_empty()).count();
+    let (preview, summary) = util::pair_tokens(&app.project.cards, &ids, d.same);
+    let before: i64 = app.project.cards.iter().filter(|c| ids.contains(&c.id)).map(|c| c.copies.max(0)).sum();
+    let printed = |v: &[Card]| -> i64 { v.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum() };
+    let after = before - (printed(&app.project.cards) - printed(&preview));
+    window(ctx, "Two-sided tokens").open(&mut open).resizable(false).default_width(520.0).show(ctx, |ui| {
+        ui.add(egui::Label::new("Put tokens back to back so each printed card has a token on both sides. Print double-sided (flip on the long edge).").wrap());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut d.selected_only, false, format!("All one-sided tokens ({n_all})"));
+            ui.add_enabled_ui(n_sel > 0, |ui| ui.radio_value(&mut d.selected_only, true, format!("Selected tokens ({n_sel})")));
+        });
+        ui.add_space(6.0);
+        ui.radio_value(&mut d.same, false, RichText::new("Different tokens back to back").strong());
+        hint(ui, "Saves paper: e.g. an Ogre on one side and a Wall on the other. Flip the card to the side you need.");
+        ui.add_space(4.0);
+        ui.radio_value(&mut d.same, true, RichText::new("Same token on both sides").strong());
+        hint(ui, "Each token shows the same face whichever way up it is.");
+        ui.add_space(8.0);
+        section(ui, "Result", |ui| {
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                if summary.is_empty() {
+                    ui.label(RichText::new("Nothing to pair.").weak());
+                }
+                for line in &summary {
+                    ui.label(line);
+                }
+            });
+            ui.add_space(4.0);
+            if !d.same {
+                ui.label(RichText::new(format!("{before} token faces on {after} printed cards")).weak());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let accent = ui.visuals().hyperlink_color;
+                if ui.add_enabled(!summary.is_empty(), egui::Button::new(RichText::new("Make them two-sided").strong().color(Color32::WHITE)).fill(accent)).clicked() {
+                    app.project.cards = preview.clone();
+                    app.changed();
+                    app.toast("Tokens are now two-sided. Undo with Ctrl+Z.");
+                    close = true;
                 }
                 if ui.button("Cancel").clicked() {
                     close = true;
@@ -867,7 +1138,7 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
 
 // ============================================================================= print preview
 pub struct PagesDlg {
-    pages: Vec<TextureHandle>,
+    pages: Vec<(TextureHandle, bool)>,
     size: Vec2,
     i: usize,
     total: usize,
@@ -880,17 +1151,17 @@ fn preview_pages(app: &mut App, selected: bool) {
     }
     let project = app.project.clone();
     let g = export::Grid::new(&project.settings);
-    let items: i64 = cards.iter().map(|c| c.copies.max(0)).sum();
+    let items: i64 = cards.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
     let total = (items as usize).div_ceil(g.per_page().max(1)).max(1);
     spawn(app, "Preparing the preview…", 0, move |_| JobResult::Pages(export::preview_pages(&project, &cards, 4.0, 30), total));
 }
 
-pub fn open_pages(app: &mut App, ctx: &egui::Context, pages: Vec<gfx::Img>, total: usize) {
+pub fn open_pages(app: &mut App, ctx: &egui::Context, pages: Vec<export::PreviewPage>, total: usize) {
     if pages.is_empty() {
         return;
     }
-    let size = Vec2::new(pages[0].width() as f32, pages[0].height() as f32);
-    let pages = pages.iter().enumerate().map(|(k, p)| texture(ctx, &format!("page{k}"), p)).collect();
+    let size = Vec2::new(pages[0].img.width() as f32, pages[0].img.height() as f32);
+    let pages = pages.iter().enumerate().map(|(k, p)| (texture(ctx, &format!("page{k}"), &p.img), p.back)).collect();
     app.dialogs.pages = Some(PagesDlg { pages, size, i: 0, total });
 }
 
@@ -902,7 +1173,7 @@ fn pages_ui(ctx: &egui::Context, d: &mut PagesDlg) -> bool {
         let k = (maxh / d.size.y).min(1.0);
         let sz = d.size * k;
         let (rect, _) = ui.allocate_exact_size(sz, Sense::hover());
-        ui.painter().image(d.pages[d.i].id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        ui.painter().image(d.pages[d.i].0.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let (l, r) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
@@ -912,8 +1183,11 @@ fn pages_ui(ctx: &egui::Context, d: &mut PagesDlg) -> bool {
             if (ui.button("Next ▶").clicked() || r) && d.i + 1 < d.pages.len() {
                 d.i += 1;
             }
-            let extra = if d.total > d.pages.len() { format!(" (showing the first {})", d.pages.len()) } else { String::new() };
-            ui.label(format!("Page {} of {}{extra}", d.i + 1, d.total));
+            let sheet = d.pages[..=d.i].iter().filter(|(_, b)| !*b).count();
+            let side = if d.pages[d.i].1 { "back side" } else { "front" };
+            let shown = d.pages.iter().filter(|(_, b)| !*b).count();
+            let extra = if d.total > shown { format!(" (showing the first {shown})") } else { String::new() };
+            ui.label(format!("Sheet {sheet} of {}, {side}{extra}", d.total));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
                     close = true;
@@ -1021,7 +1295,18 @@ fn bulk_art_ui(app: &mut App, ctx: &egui::Context, d: &mut BulkArtDlg) -> bool {
 // ============================================================================= bulk edit
 const GROUPS: [&str; 10] = ["Selected cards", "All cards", "Creatures", "Planeswalkers", "Instants and sorceries", "Artifacts", "Enchantments", "Lands", "Tokens", "Everything except tokens"];
 const TEXT_FIELDS: [(&str, &str); 8] = [("artist", "Artist"), ("set_code", "Set code"), ("language", "Language"), ("copyright", "Bottom-right text"), ("copies", "Copies to print"), ("name_size", "Title font size"), ("type_size", "Type line font size"), ("text_size", "Rules text start size")];
-const TOGGLES: [(&str, &str); 7] = [("show_original_name", "Print real name under title"), ("borderless", "Borderless"), ("big_symbol", "Big mana symbol (basic land)"), ("legendary", "Legendary crown"), ("auto_italic_reminder", "Italicize reminder text"), ("center_text", "Center rules text"), ("done", "Marked as done")];
+const TOGGLES: [(&str, &str); 10] = [
+    ("show_original_name", "Print real name under title"),
+    ("token", "Token"),
+    ("borderless", "Borderless"),
+    ("legendary", "Legendary crown"),
+    ("land", "Land texture"),
+    ("inverted", "Back-face colors"),
+    ("big_symbol", "Big mana symbol (basic land)"),
+    ("auto_italic_reminder", "Italicize reminder text"),
+    ("center_text", "Center rules text"),
+    ("done", "Marked as done"),
+];
 const PATTERNS: [&str; 4] = ["{n}/{total}", "{n}", "{set}-{n}", "{n}/{total} {set}"];
 
 pub struct BulkEditDlg {
@@ -1775,6 +2060,11 @@ pub fn show_all(app: &mut App, ctx: &egui::Context) {
     if let Some(mut d) = app.dialogs.decklist.take() {
         if decklist_ui(app, ctx, &mut d) {
             app.dialogs.decklist = Some(d);
+        }
+    }
+    if let Some(mut d) = app.dialogs.tokens.take() {
+        if tokens_ui(app, ctx, &mut d) {
+            app.dialogs.tokens = Some(d);
         }
     }
     if let Some(mut d) = app.dialogs.export.take() {
