@@ -37,9 +37,10 @@ Rust 1.91+. `cargo build --release` builds for the current system.
 The app checks `releases/latest` of this repository. To publish an update:
 
 1. Raise `version` in `Cargo.toml` (the .exe version info follows it).
-2. Build the .exe.
-3. Create a release with the tag `v<version>` (for example `v3.3.0`) and attach the file as `ProxyForge.exe`.
-   The release text is shown in the app under "What's new".
+2. Write what changed in `release-notes.md` (shown in the app under "What's new").
+3. Commit, then push a tag `v<version>` (for example `git tag v3.3.0 && git push origin v3.3.0`).
+
+GitHub Actions (`.github/workflows/release.yml`) then builds `ProxyForge.exe` and publishes the release.
 
 ## Credits
 
