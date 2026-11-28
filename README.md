@@ -1,0 +1,52 @@
+# ProxyForge
+
+A proxy card editor for Magic: The Gathering. Give real cards your own names and art,
+then print them on sheets ready to cut.
+
+**[Download the latest version](https://github.com/Mariateb/proxyforge/releases/latest)** (Windows, one .exe, nothing to install)
+
+## What it does
+
+- Start cards from Scryfall: search a card, or import a whole decklist (tokens included).
+- Your own name on the card, with the real card's name in a small banner if you want it.
+- Drop an image on the window for the art; drag and scroll to place it, or crop precisely.
+- Frames: normal, planeswalker (3 and 4 abilities), token, saga, dungeon, monarch,
+  borderless; any color, two-color frames and custom hex colors.
+- Print-ready PDF with cards at exactly 63 × 88 mm: bleed, gaps, cut marks,
+  sheet background color, card backs for double-sided printing, printer calibration.
+- Updates itself: when a new version is out, click **Update now**.
+- Help built in (F1).
+
+## First start
+
+Windows may say "Windows protected your PC" because the program isn't digitally signed:
+click **More info**, then **Run anyway**.
+
+Print the PDF at **100 % / actual size**, never "fit to page".
+
+Settings, autosaves and `crash.log` are in `C:\Users\<you>\.proxyforge`.
+
+## Building
+
+Rust 1.91+. `cargo build --release` builds for the current system.
+`build_win.sh` cross-builds the Windows .exe from Linux with MinGW
+(it needs a `x86_64-pc-windows-gnu` toolchain and `x86_64-w64-mingw32-windres` for the icon).
+
+## Releases and the updater
+
+The app checks `releases/latest` of this repository. To publish an update:
+
+1. Raise `version` in `Cargo.toml` (the .exe version info follows it).
+2. Build the .exe.
+3. Create a release with the tag `v<version>` (for example `v3.3.0`) and attach the file as `ProxyForge.exe`.
+   The release text is shown in the app under "What's new".
+
+## Credits
+
+- Card frames, symbols and fonts: [Magic Set Editor Full Magic Pack](https://github.com/MagicSetEditorPacks/Full-Magic-Pack)
+  (see `assets/CREDITS.txt`).
+- Card data: [Scryfall](https://scryfall.com).
+
+ProxyForge is unofficial fan content, not approved or endorsed by Wizards of the Coast.
+Magic: The Gathering, its card frames, symbols and names are property of Wizards of the Coast.
+Proxies are for casual play only, not for sale.

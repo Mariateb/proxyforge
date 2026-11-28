@@ -1,0 +1,530 @@
+//! Scryfall API client: search, decklist import, tokens, art download.
+
+use crate::model::{Ability, Card};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+const API: &str = "https://api.scryfall.com";
+pub const LANGS: [(&str, &str); 11] = [
+    ("English", "en"),
+    ("French", "fr"),
+    ("German", "de"),
+    ("Italian", "it"),
+    ("Spanish", "es"),
+    ("Portuguese", "pt"),
+    ("Japanese", "ja"),
+    ("Korean", "ko"),
+    ("Russian", "ru"),
+    ("Chinese (Simplified)", "zhs"),
+    ("Chinese (Traditional)", "zht"),
+];
+
+static LAST: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now() - Duration::from_secs(1)));
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(true).user_agent(concat!("ProxyForge/", env!("CARGO_PKG_VERSION"), " (personal proxy editor)")).build());
+
+fn wait() {
+    let mut l = LAST.lock().unwrap();
+    let dt = l.elapsed();
+    if dt < Duration::from_millis(110) {
+        std::thread::sleep(Duration::from_millis(110) - dt);
+    }
+    *l = Instant::now();
+}
+
+fn err_of(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            let details = resp.into_json::<Value>().ok().and_then(|v| v.get("details").and_then(|d| d.as_str()).map(String::from)).unwrap_or_default();
+            if code == 404 { if details.is_empty() { "Not found".into() } else { details } } else { format!("Scryfall error {code}: {details}") }
+        }
+        ureq::Error::Transport(t) => format!("Could not reach Scryfall ({t}). Check your internet connection."),
+    }
+}
+
+fn get(url: &str) -> Result<Value, String> {
+    wait();
+    AGENT.get(url).set("Accept", "application/json;q=0.9,*/*;q=0.8").call().map_err(err_of)?.into_json().map_err(|e| e.to_string())
+}
+
+fn post(url: &str, body: Value) -> Result<Value, String> {
+    wait();
+    AGENT.post(url).set("Accept", "application/json").send_json(body).map_err(err_of)?.into_json().map_err(|e| e.to_string())
+}
+
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn search(query: &str, lang: &str, unique: &str, page: u32, order: &str, extras: bool) -> Result<(Vec<Value>, bool, u64), String> {
+    let mut q = query.trim().to_string();
+    if !lang.is_empty() && lang != "en" && !q.contains("lang:") {
+        q += &format!(" lang:{lang}");
+    }
+    let mut url = format!("{API}/cards/search?q={}&unique={unique}&page={page}&include_multilingual={}", enc(&q), if lang != "en" { "true" } else { "false" });
+    if !order.is_empty() {
+        url += &format!("&order={order}&dir={}", if order == "released" { "desc" } else { "auto" });
+    }
+    let ql = q.to_lowercase();
+    if extras || ql.contains("t:token") || ql.contains("type:token") || ql.contains("is:token") {
+        url += "&include_extras=true";
+    }
+    match get(&url) {
+        Ok(v) => Ok((
+            v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default(),
+            v.get("has_more").and_then(|b| b.as_bool()).unwrap_or(false),
+            v.get("total_cards").and_then(|n| n.as_u64()).unwrap_or(0),
+        )),
+        Err(e) if e.contains("No cards found") || e.contains("didn't match") => Ok((vec![], false, 0)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn named(name: &str) -> Result<Value, String> {
+    get(&format!("{API}/cards/named?fuzzy={}", enc(name)))
+}
+
+pub fn by_id(id: &str) -> Result<Value, String> {
+    get(&format!("{API}/cards/{id}"))
+}
+
+/// The English version of a (possibly localized) printing.
+pub fn english(card: &Value) -> Value {
+    if card["lang"].as_str().unwrap_or("en") == "en" {
+        return card.clone();
+    }
+    if let (Some(set), Some(num)) = (card["set"].as_str(), card["collector_number"].as_str()) {
+        if let Ok(v) = get(&format!("{API}/cards/{set}/{num}")) {
+            return v;
+        }
+    }
+    card.clone()
+}
+
+/// The same printing in another language, or the newest printing in that language.
+pub fn localized(card: &Value, lang: &str) -> Option<Value> {
+    if lang.is_empty() || lang == "en" || card["lang"].as_str() == Some(lang) {
+        return Some(card.clone());
+    }
+    if let (Some(set), Some(num)) = (card["set"].as_str(), card["collector_number"].as_str()) {
+        if let Ok(v) = get(&format!("{API}/cards/{set}/{num}/{lang}")) {
+            return Some(v);
+        }
+    }
+    let name = card["name"].as_str().unwrap_or("");
+    if let Ok((data, _, _)) = search(&format!("!\"{name}\""), lang, "prints", 1, "", false) {
+        return data.into_iter().find(|c| c["lang"].as_str() == Some(lang));
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct DeckEntry {
+    pub qty: i64,
+    pub name: String,
+    pub set: String,
+    pub number: String,
+    pub proxy: String,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenEntry {
+    pub qty: i64,
+    pub name: String,
+    pub filters: String,
+    pub proxy: String,
+    pub line: usize,
+}
+
+const HEADERS: [&str; 5] = ["deck", "sideboard", "commander", "maybeboard", "companion"];
+
+fn split_proxy(raw: &str) -> (String, String) {
+    let line = raw.trim();
+    match line.split_once('|') {
+        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+        None => (line.to_string(), String::new()),
+    }
+}
+
+/// Walk the list; `f(line, proxy, in_tokens, lineno)` for each content line.
+fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize)) {
+    let mut in_tokens = false;
+    for (n, raw) in text.lines().enumerate() {
+        let (line, proxy) = split_proxy(raw);
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let head = line.trim_end_matches(':').trim().to_lowercase();
+        if line.ends_with(':') || HEADERS.contains(&head.as_str()) || head == "tokens" || head == "token" {
+            in_tokens = head == "tokens" || head == "token";
+            continue;
+        }
+        f(&line, &proxy, in_tokens, n);
+    }
+}
+
+/// "2x Island" / "2 Island" -> (Some(2), "Island")
+fn leading_qty(line: &str) -> (Option<i64>, &str) {
+    let d = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    if d == 0 {
+        return (None, line);
+    }
+    let qty = line[..d].parse().ok();
+    let after = &line[d..];
+    let r1 = after.trim_start_matches([' ', '\t']);
+    if let Some(r2) = r1.strip_prefix(['x', 'X']) {
+        if r2.starts_with([' ', '\t']) {
+            return (qty, r2.trim_start());
+        }
+    }
+    if after.starts_with([' ', '\t']) && !r1.is_empty() {
+        return (qty, r1);
+    }
+    (None, line)
+}
+
+pub fn parse_decklist(text: &str) -> Vec<DeckEntry> {
+    let mut out = vec![];
+    walk(text, |line, proxy, in_tokens, n| {
+        if in_tokens {
+            return;
+        }
+        let line = line.trim_end_matches("*F*").trim();
+        let (qty, rest) = leading_qty(line);
+        let mut name = rest.trim().to_string();
+        let (mut set, mut number) = (String::new(), String::new());
+        // "(SET) 123" at the end
+        if let Some(open) = name.rfind('(') {
+            if let Some(close) = name[open..].find(')') {
+                let code = &name[open + 1..open + close];
+                let after = name[open + close + 1..].trim().to_string();
+                if (2..=6).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric()) && !after.contains(' ') {
+                    set = code.to_lowercase();
+                    number = after;
+                    name = name[..open].trim().to_string();
+                }
+            }
+        }
+        if let Some((a, _)) = name.split_once(" // ") {
+            name = a.to_string();
+        }
+        if name.is_empty() {
+            return;
+        }
+        out.push(DeckEntry { qty: qty.unwrap_or(1), name, set, number, proxy: proxy.to_string(), line: n });
+    });
+    out
+}
+
+pub fn parse_tokens(text: &str) -> Vec<TokenEntry> {
+    let mut out = vec![];
+    walk(text, |line, proxy, in_tokens, n| {
+        if !in_tokens {
+            return;
+        }
+        let mut filters = vec![];
+        let mut rest = String::new();
+        let mut cur = line;
+        while let Some(i) = cur.find('[') {
+            rest.push_str(&cur[..i]);
+            if let Some(j) = cur[i..].find(']') {
+                filters.push(cur[i + 1..i + j].to_string());
+                cur = &cur[i + j + 1..];
+            } else {
+                cur = &cur[i..];
+                break;
+            }
+        }
+        rest.push_str(cur);
+        let (qty, name) = leading_qty(rest.trim());
+        out.push(TokenEntry { qty: qty.unwrap_or(1), name: name.trim().to_string(), filters: filters.join(" ").trim().to_string(), proxy: proxy.to_string(), line: n });
+    });
+    out
+}
+
+pub fn find_token(name: &str, filters: &str) -> Result<Option<Value>, String> {
+    let mut q = format!("!\"{name}\" {filters}").trim().to_string();
+    let fl = filters.to_lowercase();
+    if !(fl.contains("t:") || fl.contains("type:")) {
+        q += " t:token";
+    }
+    let (mut data, _, _) = search(&q, "en", "cards", 1, "released", true)?;
+    if data.is_empty() && !filters.is_empty() {
+        data = search(&format!("!\"{name}\" t:token"), "en", "cards", 1, "released", true)?.0;
+    }
+    Ok(data.into_iter().next())
+}
+
+/// Resolve many cards (75 per request). Returns ([(entry index, card)], [missing names]).
+pub fn collection(entries: &[DeckEntry]) -> Result<(Vec<(usize, Value)>, Vec<String>), String> {
+    let mut found = vec![];
+    let mut missing = vec![];
+    for (ci, chunk) in entries.chunks(75).enumerate() {
+        let ids: Vec<Value> = chunk
+            .iter()
+            .map(|e| {
+                if !e.set.is_empty() && !e.number.is_empty() {
+                    json!({"set": e.set, "collector_number": e.number})
+                } else if !e.set.is_empty() {
+                    json!({"name": e.name, "set": e.set})
+                } else {
+                    json!({"name": e.name})
+                }
+            })
+            .collect();
+        let res = post(&format!("{API}/cards/collection"), json!({ "identifiers": ids }))?;
+        let data = res["data"].as_array().cloned().unwrap_or_default();
+        let mut by_name: HashMap<String, Value> = HashMap::new();
+        for c in &data {
+            let n = c["name"].as_str().unwrap_or("").to_lowercase();
+            if let Some((a, _)) = n.split_once(" // ") {
+                by_name.insert(a.to_string(), c.clone());
+            }
+            by_name.insert(n, c.clone());
+        }
+        let nf: Vec<String> = res["not_found"].as_array().cloned().unwrap_or_default().iter().map(|v| v.to_string()).collect();
+        for (k, (e, ident)) in chunk.iter().zip(ids.iter()).enumerate() {
+            if nf.contains(&ident.to_string()) {
+                missing.push(e.name.clone());
+                continue;
+            }
+            let card = by_name.get(&e.name.to_lowercase()).cloned().or_else(|| data.iter().find(|c| c["set"].as_str() == Some(&e.set) && c["collector_number"].as_str() == Some(&e.number)).cloned());
+            match card {
+                Some(c) => found.push((ci * 75 + k, c)),
+                None => missing.push(e.name.clone()),
+            }
+        }
+    }
+    Ok((found, missing))
+}
+
+pub fn by_ids(ids: &[String]) -> Result<HashMap<String, Value>, String> {
+    let mut out = HashMap::new();
+    let ids: Vec<&String> = ids.iter().filter(|i| !i.is_empty()).collect();
+    for chunk in ids.chunks(75) {
+        let body = json!({ "identifiers": chunk.iter().map(|x| json!({"id": x})).collect::<Vec<_>>() });
+        let res = post(&format!("{API}/cards/collection"), body)?;
+        for c in res["data"].as_array().cloned().unwrap_or_default() {
+            if let Some(id) = c["id"].as_str() {
+                out.insert(id.to_string(), c.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn face_obj(card: &Value, face: usize) -> &Value {
+    match card["card_faces"].as_array() {
+        Some(fs) if !fs.is_empty() && card.get("oracle_text").is_none() => fs.get(face).unwrap_or(&fs[0]),
+        _ => card,
+    }
+}
+
+pub fn face_flavor(card: &Value, face: usize) -> String {
+    face_obj(card, face)["flavor_text"].as_str().unwrap_or("").to_string()
+}
+
+pub fn art_url(card: &Value, kind: &str, face: usize) -> String {
+    if let Some(u) = card["image_uris"][kind].as_str() {
+        return u.to_string();
+    }
+    if let Some(fs) = card["card_faces"].as_array() {
+        if let Some(f) = fs.get(face).or(fs.first()) {
+            if let Some(u) = f["image_uris"][kind].as_str() {
+                return u.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Faces to import: both faces of a double-faced card (each with its own picture), else one.
+pub fn faces(card: &Value) -> Vec<usize> {
+    if card.get("image_uris").is_none() {
+        if let Some(fs) = card["card_faces"].as_array() {
+            if fs.len() >= 2 && fs.iter().all(|f| f.get("image_uris").is_some()) {
+                return (0..fs.len()).collect();
+            }
+        }
+    }
+    vec![0]
+}
+
+pub fn download(url: &str, folder: &Path, filename: &str) -> Result<PathBuf, String> {
+    wait();
+    let resp = AGENT.get(url).call().map_err(err_of)?;
+    let mut data = vec![];
+    resp.into_reader().take(40_000_000).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let ext = if url.contains(".jpg") { "jpg" } else { "png" };
+    let safe: String = filename.chars().filter(|c| c.is_alphanumeric() || " -_()".contains(*c)).collect();
+    let p = folder.join(format!("{}.{ext}", safe.trim()));
+    std::fs::write(&p, data).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// Thumbnail bytes (for the search dialog).
+pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    wait();
+    let resp = AGENT.get(url).call().map_err(err_of)?;
+    let mut data = vec![];
+    resp.into_reader().take(10_000_000).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn wubrg(cols: &Value) -> Vec<String> {
+    let have: Vec<String> = cols.as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect()).unwrap_or_default();
+    ["W", "U", "B", "R", "G"].iter().filter(|c| have.iter().any(|h| h == *c)).map(|c| c.to_string()).collect()
+}
+
+/// Convert one face of a Scryfall card into an editable Card.
+pub fn to_card(sc: &Value, english: Option<&Value>, replace_name: bool, face_index: usize) -> Card {
+    let en = english.unwrap_or(sc);
+    let split = sc["card_faces"].as_array().map(|a| !a.is_empty()).unwrap_or(false) && sc.get("oracle_text").is_none();
+    let face = face_obj(sc, face_index);
+    let en_face = face_obj(en, face_index);
+    let mut printed = face["printed_name"].as_str().map(String::from).unwrap_or_else(|| s(&face["name"]));
+    if let Some((a, _)) = printed.clone().split_once(" // ") {
+        printed = a.to_string();
+    }
+    let en_type = en_face["type_line"].as_str().map(String::from).unwrap_or_else(|| s(&face["type_line"]));
+    let type_line = face["printed_type_line"].as_str().map(String::from).unwrap_or_else(|| s(&face["type_line"]));
+    let mut txt = face["printed_text"].as_str().map(String::from).unwrap_or_else(|| s(&face["oracle_text"]));
+    let mut c = Card::default();
+    c.name = printed.clone();
+    c.original_name = printed.clone();
+    c.mana_cost = if split { s(&face["mana_cost"]) } else { s(&sc["mana_cost"]) };
+    c.face = face_index as i64;
+    c.type_line = type_line;
+    c.flavor_text = s(&face["flavor_text"]);
+    c.original_flavor = c.flavor_text.clone();
+    c.power = s(&face["power"]);
+    c.toughness = s(&face["toughness"]);
+    c.loyalty = s(&face["loyalty"]);
+    c.artist = face["artist"].as_str().map(String::from).unwrap_or_else(|| s(&sc["artist"]));
+    c.set_code = s(&sc["set"]).to_uppercase();
+    c.collector_number = s(&sc["collector_number"]);
+    c.rarity = match sc["rarity"].as_str().unwrap_or("") {
+        "common" => "C",
+        "uncommon" => "U",
+        "rare" => "R",
+        "mythic" => "M",
+        "special" | "bonus" => "S",
+        _ => "",
+    }
+    .into();
+    c.language = sc["lang"].as_str().unwrap_or("en").to_uppercase();
+    c.scryfall_id = s(&sc["id"]);
+    c.legendary = en_type.contains("Legendary");
+    c.land = en_type.contains("Land") && !en_type.contains("Creature");
+    let designation = en_type.trim() == "Card";
+    if designation {
+        c.type_line = "Designation".into();
+    }
+    if replace_name && !printed.is_empty() {
+        txt = txt.replace(&printed, "~");
+        if let Some((short, _)) = printed.split_once(',') {
+            let short = short.trim();
+            if short.chars().count() > 2 {
+                txt = replace_word(&txt, short, "~~");
+            }
+        }
+    }
+    if en_type.contains("Planeswalker") {
+        c.frame = "planeswalker".into();
+        c.abilities = txt
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let l = line.trim();
+                if let Some((cost, rest)) = l.split_once(':') {
+                    let cs = cost.trim();
+                    let body = cs.trim_start_matches(['+', '-', '−']);
+                    if !cs.is_empty() && (body == "X" || (!body.is_empty() && body.chars().all(|ch| ch.is_ascii_digit()))) {
+                        return Ability { cost: cs.replace('−', "-"), text: rest.trim().to_string() };
+                    }
+                }
+                Ability { cost: String::new(), text: l.to_string() }
+            })
+            .collect();
+    } else {
+        c.rules_text = txt;
+    }
+    let colors = if face.get("colors").is_some() { wubrg(&face["colors"]) } else { wubrg(&sc["colors"]) };
+    let cost = c.mana_cost.clone();
+    let hybrid = cost.contains('/') && ["W", "U", "B", "R", "G"].iter().filter(|x| cost.contains(&format!("{{{x}/")) || cost.contains(&format!("/{x}}}"))).count() >= 2;
+    if c.land {
+        let ident = if sc.get("produced_mana").is_some() { wubrg(&sc["produced_mana"]) } else { wubrg(&sc["color_identity"]) };
+        match ident.len() {
+            1 => c.color = ident[0].clone(),
+            2 => {
+                c.color = ident[0].clone();
+                c.color2 = ident[1].clone();
+            }
+            0 => c.color = "C".into(),
+            _ => c.color = "M".into(),
+        }
+    } else if colors.is_empty() {
+        c.color = if en_type.contains("Artifact") { "A" } else { "C" }.into();
+    } else if colors.len() == 1 {
+        c.color = colors[0].clone();
+    } else if colors.len() == 2 && hybrid {
+        c.color = colors[0].clone();
+        c.color2 = colors[1].clone();
+    } else {
+        c.color = "M".into();
+    }
+    let layout = sc["layout"].as_str().unwrap_or("");
+    if designation {
+        c.frame = "designation".into();
+        c.rarity = "T".into();
+    } else if en_type.contains("Token") || layout == "token" || layout == "double_faced_token" {
+        c.rarity = "T".into();
+        if c.frame != "planeswalker" {
+            c.frame = "token".into();
+        }
+    }
+    if en_type.contains("Dungeon") {
+        c.frame = "dungeon".into();
+        c.color = "C".into();
+        c.color2.clear();
+    } else if en_type.contains("Saga") && c.frame == "normal" {
+        c.frame = "saga".into();
+    }
+    if sc["border_color"].as_str() == Some("borderless") && (c.frame == "normal" || c.frame == "planeswalker") {
+        c.borderless = true;
+    }
+    c.big_symbol = en_type.contains("Basic") && en_type.contains("Land");
+    c
+}
+
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(word) {
+        let before_ok = rest[..i].chars().last().map(|c| !c.is_alphanumeric()).unwrap_or(true);
+        let after = &rest[i + word.len()..];
+        let after_ok = after.chars().next().map(|c| !c.is_alphanumeric()).unwrap_or(true);
+        out.push_str(&rest[..i]);
+        out.push_str(if before_ok && after_ok { with } else { word });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}

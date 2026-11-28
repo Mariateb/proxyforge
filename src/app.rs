@@ -1,0 +1,1521 @@
+//! Main window: state, background work, menus, card list, preview.
+
+use crate::dialogs::{self, Dialogs};
+use crate::editor;
+use crate::model::{self, Card, Project, config_dir};
+use crate::render::{self, Corners, Opts};
+use crate::{scryfall, updater, util};
+use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText, Sense, Vec2};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const PREVIEW_SCALE: f32 = 1.3;
+pub const SMALL_TEXT: f32 = 0.68;
+const AUTOSAVE: Duration = Duration::from_secs(60);
+
+// ---- background work --------------------------------------------------------------------
+pub enum JobResult {
+    Imported { cards: Vec<Card>, missing: Vec<String> },
+    ArtDownloaded { card_id: String, path: Result<PathBuf, String>, artist: String },
+    Exported(Result<(String, PathBuf), String>),
+    Pages(Vec<crate::gfx::Img>, usize),
+    Flavors(Result<HashMap<String, String>, String>),
+    TextSizes(Vec<(String, f32)>),
+    Search(Result<(Vec<serde_json::Value>, bool, u64), String>, bool),
+    Thumb(String, Result<Vec<u8>, String>),
+    FillCard(Result<(serde_json::Value, Option<serde_json::Value>), String>, bool, bool),
+    Message(String),
+}
+
+pub struct Job {
+    pub label: String,
+    pub done: Arc<AtomicUsize>,
+    pub total: usize,
+    pub rx: Receiver<JobResult>,
+}
+
+struct PreviewJob {
+    seq: u64,
+    card: Card,
+    opts: Opts,
+}
+struct PreviewDone {
+    seq: u64,
+    id: String,
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+    ratio: f32,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub until: Instant,
+}
+
+pub enum Confirm {
+    Unsaved(AfterConfirm),
+    Recovery { auto: PathBuf, project: Option<PathBuf> },
+    SmallTextExport(Vec<String>),
+    Message(String, String),
+    Opened(String, PathBuf),
+    DeleteMany(usize),
+}
+
+#[derive(Clone)]
+pub enum AfterConfirm {
+    NewProject,
+    Open(PathBuf),
+    Quit,
+}
+
+pub struct App {
+    pub project: Project,
+    pub current: Option<String>,
+    pub selected: Vec<String>,
+    pub anchor: Option<usize>,
+    pub dirty: bool,
+    pub tab: editor::Tab,
+    pub filter: String,
+    pub progress_filter: String,
+    pub type_filter: String,
+    pub small_text: HashMap<String, f32>,
+    pub art_exists: HashMap<String, (String, bool)>,
+    pub status: String,
+    pub toast: Option<Toast>,
+    pub jobs: Vec<Job>,
+    pub dialogs: Dialogs,
+    pub confirm: Option<Confirm>,
+    pub dark: bool,
+    pub editor: editor::EditorState,
+    pub ctx: Option<egui::Context>,
+    // preview
+    preview_tx: Sender<PreviewJob>,
+    preview_rx: Receiver<PreviewDone>,
+    preview_gen: u64,
+    preview_key: String,
+    pub preview_tex: Option<egui::TextureHandle>,
+    preview_shown_for: String,
+    pub drag_crop: Option<model::Crop>,
+    // undo
+    history: Vec<(String, Option<String>)>,
+    hpos: usize,
+    last_change: Option<Instant>,
+    // autosave
+    last_autosave: Instant,
+    title: String,
+    allow_close: bool,
+    // help & updates
+    pub help_open: bool,
+    pub help_topic: usize,
+    auto_update: bool,
+    update_check: Option<(Receiver<Result<Option<updater::UpdateInfo>, String>>, bool)>,
+    update_avail: Option<updater::UpdateInfo>,
+    update_hidden: bool,
+    update_dl: Option<(Receiver<Result<PathBuf, String>>, Arc<AtomicU64>, u64)>,
+}
+
+pub fn prefs() -> serde_json::Value {
+    std::fs::read_to_string(config_dir().join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}))
+}
+
+pub fn save_pref(key: &str, val: serde_json::Value) {
+    let mut p = prefs();
+    p[key] = val;
+    let _ = std::fs::create_dir_all(config_dir());
+    let _ = std::fs::write(config_dir().join("settings.json"), p.to_string());
+}
+
+pub fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let accent = if dark { Color32::from_rgb(90, 160, 255) } else { Color32::from_rgb(0, 95, 184) };
+    v.selection.bg_fill = accent.linear_multiply(if dark { 0.55 } else { 0.35 });
+    v.hyperlink_color = accent;
+    v.widgets.hovered.corner_radius = 6.into();
+    v.widgets.inactive.corner_radius = 6.into();
+    v.widgets.active.corner_radius = 6.into();
+    v.window_corner_radius = 10.into();
+    if dark {
+        v.extreme_bg_color = Color32::from_gray(24);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_gray(70));
+    } else {
+        v.panel_fill = Color32::from_rgb(244, 244, 242);
+        v.window_fill = Color32::from_rgb(250, 250, 249);
+        v.extreme_bg_color = Color32::from_rgb(236, 236, 233);
+        v.faint_bg_color = Color32::from_rgb(238, 238, 236);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_gray(178));
+    }
+    // Pin the theme so the OS light/dark setting can't override the user's choice.
+    let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
+    ctx.set_theme(theme);
+    ctx.set_visuals_of(theme, v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        s.spacing.button_padding = Vec2::new(10.0, 5.0);
+        s.spacing.interact_size.y = 26.0;
+        s.spacing.window_margin = egui::Margin::same(12);
+        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+    });
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> App {
+        let ctx = cc.egui_ctx.clone();
+        let dark = prefs()["theme"].as_str() == Some("dark");
+        apply_theme(&ctx, dark);
+        // preview worker: renders the latest requested card, off the UI thread
+        let (tx, jrx) = channel::<PreviewJob>();
+        let (dtx, rx) = channel::<PreviewDone>();
+        let wctx = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok(mut job) = jrx.recv() {
+                while let Ok(newer) = jrx.try_recv() {
+                    job = newer; // skip stale requests
+                }
+                let r = render::render(&job.card, &job.opts);
+                let (w, h) = (r.img.width() as usize, r.img.height() as usize);
+                let _ = dtx.send(PreviewDone { seq: job.seq, id: job.card.id.clone(), w, h, rgba: r.img.data().to_vec(), ratio: r.text_ratio });
+                wctx.request_repaint();
+            }
+        });
+        let mut app = App {
+            project: Project::default(),
+            current: None,
+            selected: vec![],
+            anchor: None,
+            dirty: false,
+            tab: editor::Tab::Card,
+            filter: String::new(),
+            progress_filter: "All cards".into(),
+            type_filter: "All types".into(),
+            small_text: HashMap::new(),
+            art_exists: HashMap::new(),
+            status: "Ready".into(),
+            toast: None,
+            jobs: vec![],
+            dialogs: Dialogs::default(),
+            confirm: None,
+            dark,
+            editor: editor::EditorState::default(),
+            ctx: Some(ctx.clone()),
+            preview_tx: tx,
+            preview_rx: rx,
+            preview_gen: 0,
+            preview_key: String::new(),
+            preview_tex: None,
+            preview_shown_for: String::new(),
+            drag_crop: None,
+            history: vec![],
+            hpos: 0,
+            last_change: None,
+            last_autosave: Instant::now(),
+            title: String::new(),
+            allow_close: false,
+            help_open: false,
+            help_topic: 0,
+            auto_update: prefs()["update_check"].as_bool().unwrap_or(true),
+            update_check: None,
+            update_avail: None,
+            update_hidden: false,
+            update_dl: None,
+        };
+        updater::cleanup();
+        if app.auto_update {
+            app.check_updates(false);
+        }
+        match path {
+            Some(p) => app.open_project(&p),
+            None => {
+                app.loaded();
+                let auto = app.autosave_path(None);
+                if auto.exists() {
+                    app.confirm = Some(Confirm::Recovery { auto, project: None });
+                }
+            }
+        }
+        app
+    }
+
+    // ---- updates ------------------------------------------------------------------------
+    pub fn check_updates(&mut self, manual: bool) {
+        if self.update_check.is_some() || self.update_dl.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check());
+        });
+        self.update_check = Some((rx, manual));
+        if manual {
+            self.toast("Checking for updates…");
+        }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        if let Some((rx, manual)) = &self.update_check {
+            let manual = *manual;
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.update_check = None;
+                    match r {
+                        Ok(Some(info)) => {
+                            self.update_avail = Some(info);
+                            self.update_hidden = false;
+                        }
+                        Ok(None) if manual => self.message("Updates", format!("You have the latest version ({}).", env!("CARGO_PKG_VERSION"))),
+                        Err(e) if manual => self.message("Updates", format!("Couldn't check for updates.\n{e}")),
+                        _ => {}
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(300)),
+                Err(_) => self.update_check = None,
+            }
+        }
+        if let Some((rx, _, _)) = &self.update_dl {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.update_dl = None;
+                    match r.and_then(|exe| updater::restart(&exe)) {
+                        Ok(()) => {
+                            self.dirty = false;
+                            self.allow_close = true;
+                            ctx.request_repaint();
+                        }
+                        Err(e) => self.message("Update", e),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(_) => self.update_dl = None,
+            }
+        }
+    }
+
+    fn start_update(&mut self) {
+        let Some(info) = self.update_avail.clone() else { return };
+        if self.dirty && !self.project.cards.is_empty() && !self.save() {
+            self.toast("Update cancelled: the project wasn't saved.");
+            return;
+        }
+        let (tx, rx) = channel();
+        let done = Arc::new(AtomicU64::new(0));
+        let d2 = done.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::install(&info, d2));
+        });
+        let size = self.update_avail.as_ref().map(|i| i.size).unwrap_or(0);
+        self.update_dl = Some((rx, done, size));
+    }
+
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.update_avail.clone() else { return };
+        ui.horizontal(|ui| {
+            if let Some((_, done, size)) = &self.update_dl {
+                let got = done.load(Ordering::Relaxed);
+                ui.label(format!("Downloading ProxyForge {}…", info.version));
+                let frac = if *size > 0 { got as f32 / *size as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!("{:.1} / {:.1} MB", got as f64 / 1e6, *size as f64 / 1e6)));
+                return;
+            }
+            ui.label(egui::RichText::new(format!("⬆ ProxyForge {} is available", info.version)).strong());
+            ui.weak(format!("(you have {})", env!("CARGO_PKG_VERSION")));
+            if ui.button("Update now").on_hover_text("Saves your project, downloads the new version and restarts").clicked() {
+                self.start_update();
+            }
+            let notes = if info.notes.is_empty() { "See the release page for details.".to_string() } else { info.notes.clone() };
+            if ui.button("What's new").clicked() {
+                self.message(&format!("What's new in {}", info.version), notes);
+            }
+            if ui.button("Later").clicked() {
+                self.update_hidden = true;
+            }
+        });
+    }
+
+    // ---- small helpers ----------------------------------------------------------------
+    pub fn toast(&mut self, t: impl Into<String>) {
+        let t = t.into();
+        self.status = t.clone();
+        self.toast = Some(Toast { text: t, until: Instant::now() + Duration::from_secs(4) });
+    }
+
+    pub fn message(&mut self, title: &str, body: impl Into<String>) {
+        self.confirm = Some(Confirm::Message(title.into(), body.into()));
+    }
+
+    pub fn idx(&self, id: &str) -> Option<usize> {
+        self.project.cards.iter().position(|c| c.id == id)
+    }
+
+    pub fn current_idx(&self) -> Option<usize> {
+        self.current.as_deref().and_then(|id| self.idx(id))
+    }
+
+    pub fn select(&mut self, id: &str) {
+        self.current = Some(id.to_string());
+        self.selected = vec![id.to_string()];
+        self.anchor = self.idx(id);
+        self.editor.scroll_to = Some(id.to_string());
+    }
+
+    pub fn selected_cards(&self) -> Vec<Card> {
+        self.project.cards.iter().filter(|c| self.selected.contains(&c.id)).cloned().collect()
+    }
+
+    pub fn art_folder(&self) -> PathBuf {
+        match self.project.folder() {
+            Some(f) => f.join("art"),
+            None => std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default().join("ProxyForge art"),
+        }
+    }
+
+    pub fn defaults(&self, mut c: Card, imported: bool) -> Card {
+        let st = &self.project.settings;
+        if !st.default_artist.is_empty() && (c.artist.is_empty() || (imported && st.defaults_on_import)) {
+            c.artist = st.default_artist.clone();
+        }
+        if !imported || st.defaults_on_import {
+            if !st.default_set_code.is_empty() {
+                c.set_code = st.default_set_code.clone();
+            }
+            if !st.default_language.is_empty() {
+                c.language = st.default_language.clone();
+            }
+            if !st.default_copyright.is_empty() {
+                c.copyright = st.default_copyright.clone();
+            }
+        }
+        c
+    }
+
+    pub fn art_exists(&mut self, c: &Card) -> bool {
+        if let Some((p, e)) = self.art_exists.get(&c.id) {
+            if *p == c.art_path {
+                return *e;
+            }
+        }
+        let e = !c.art_path.is_empty() && self.project.resolve(&c.art_path).exists();
+        self.art_exists.insert(c.id.clone(), (c.art_path.clone(), e));
+        e
+    }
+
+    pub fn issues(&mut self, c: &Card) -> util::Issues {
+        let art = self.art_exists(c);
+        util::issues(c, art, self.small_text.contains_key(&c.id))
+    }
+
+    // ---- change tracking / undo -------------------------------------------------------------
+    pub fn changed(&mut self) {
+        self.dirty = true;
+        self.last_change = Some(Instant::now());
+    }
+
+    fn reset_history(&mut self) {
+        self.history = vec![(self.project.cards_json(), self.current.clone())];
+        self.hpos = 0;
+        self.last_change = None;
+    }
+
+    fn snapshot(&mut self) {
+        self.last_change = None;
+        let st = self.project.cards_json();
+        if self.history.get(self.hpos).map(|h| h.0 == st).unwrap_or(false) {
+            return;
+        }
+        self.history.truncate(self.hpos + 1);
+        self.history.push((st, self.current.clone()));
+        if self.history.len() > 300 {
+            self.history.remove(0);
+        }
+        self.hpos = self.history.len() - 1;
+    }
+
+    pub fn undo(&mut self) {
+        if self.last_change.is_some() {
+            self.snapshot();
+        }
+        if self.hpos == 0 {
+            self.toast("Nothing to undo.");
+            return;
+        }
+        let focus = self.history[self.hpos].1.clone();
+        self.hpos -= 1;
+        self.restore(focus);
+        self.toast("Undone.");
+    }
+
+    pub fn redo(&mut self) {
+        if self.last_change.is_some() {
+            self.snapshot();
+        }
+        if self.hpos + 1 >= self.history.len() {
+            self.toast("Nothing to redo.");
+            return;
+        }
+        self.hpos += 1;
+        let focus = self.history[self.hpos].1.clone();
+        self.restore(focus);
+        self.toast("Redone.");
+    }
+
+    fn restore(&mut self, focus: Option<String>) {
+        if let Ok(cards) = serde_json::from_str::<Vec<Card>>(&self.history[self.hpos].0) {
+            self.project.cards = cards;
+            self.dirty = true;
+            let target = focus.filter(|f| self.idx(f).is_some()).or_else(|| self.current.clone().filter(|c| self.idx(c).is_some()));
+            match target {
+                Some(t) => self.select(&t),
+                None => {
+                    self.current = None;
+                    self.selected.clear();
+                }
+            }
+        }
+    }
+
+    // ---- project ------------------------------------------------------------------------------
+    pub fn loaded(&mut self) {
+        self.small_text.clear();
+        self.art_exists.clear();
+        self.editor.forget_dims();
+        self.preview_key.clear();
+        self.current = self.project.cards.first().map(|c| c.id.clone());
+        self.selected = self.current.iter().cloned().collect();
+        self.reset_history();
+        self.check_text_sizes();
+    }
+
+    pub fn check_text_sizes(&mut self) {
+        let cards = self.project.cards.clone();
+        let (tx, rx) = channel();
+        let done = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+            let v: Vec<(String, f32)> = cards.par_iter().map(|c| (c.id.clone(), render::text_scale(c))).collect();
+            let _ = tx.send(JobResult::TextSizes(v));
+        });
+        self.jobs.push(Job { label: String::new(), done, total: 0, rx });
+    }
+
+    pub fn autosave_path(&self, project: Option<&Path>) -> PathBuf {
+        match project.or(self.project.path.as_deref()) {
+            Some(p) => {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                p.with_file_name(format!(".{name}.autosave"))
+            }
+            None => config_dir().join("untitled.autosave.pfproj"),
+        }
+    }
+
+    pub fn open_project(&mut self, p: &Path) {
+        match Project::load(p) {
+            Ok(pr) => {
+                self.project = pr;
+                self.dirty = false;
+                self.loaded();
+                self.add_recent(p);
+                self.toast(format!("Opened {}", p.display()));
+                let auto = self.autosave_path(Some(p));
+                if auto.exists() {
+                    let newer = match (std::fs::metadata(&auto).and_then(|m| m.modified()), std::fs::metadata(p).and_then(|m| m.modified())) {
+                        (Ok(a), Ok(b)) => a > b,
+                        _ => true,
+                    };
+                    if newer {
+                        self.confirm = Some(Confirm::Recovery { auto, project: Some(p.to_path_buf()) });
+                    } else {
+                        let _ = std::fs::remove_file(auto);
+                    }
+                }
+            }
+            Err(e) => self.message("Open", format!("Could not open the project:\n{e}")),
+        }
+    }
+
+    pub fn new_project(&mut self) {
+        self.project = Project::default();
+        self.dirty = false;
+        self.loaded();
+    }
+
+    pub fn save(&mut self) -> bool {
+        match self.project.path.clone() {
+            None => self.save_as(),
+            Some(p) => self.save_to(&p),
+        }
+    }
+
+    pub fn save_as(&mut self) -> bool {
+        let Some(p) = rfd::FileDialog::new().add_filter("ProxyForge project", &["pfproj"]).set_file_name("My proxies.pfproj").save_file() else {
+            return false;
+        };
+        let p = if p.extension().is_none() { p.with_extension("pfproj") } else { p };
+        let old = self.autosave_path(None);
+        let ok = self.save_to(&p);
+        if ok {
+            let _ = std::fs::remove_file(old);
+        }
+        ok
+    }
+
+    fn save_to(&mut self, p: &Path) -> bool {
+        match self.project.save(p) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(self.autosave_path(None));
+                self.dirty = false;
+                self.art_exists.clear();
+                self.add_recent(p);
+                self.toast(format!("Saved {}", p.display()));
+                true
+            }
+            Err(e) => {
+                self.message("Save", e);
+                false
+            }
+        }
+    }
+
+    pub fn recent(&self) -> Vec<PathBuf> {
+        std::fs::read_to_string(config_dir().join("recent.json")).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()).unwrap_or_default().into_iter().map(PathBuf::from).collect()
+    }
+
+    pub fn add_recent(&self, p: &Path) {
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let mut v: Vec<PathBuf> = self.recent().into_iter().filter(|x| *x != p).collect();
+        v.insert(0, p);
+        v.truncate(10);
+        let s: Vec<String> = v.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let _ = std::fs::create_dir_all(config_dir());
+        let _ = std::fs::write(config_dir().join("recent.json"), serde_json::to_string(&s).unwrap_or_default());
+    }
+
+    /// Run `f` now, or after asking to save unsaved changes.
+    pub fn guard(&mut self, then: AfterConfirm) {
+        if self.dirty && !self.project.cards.is_empty() {
+            self.confirm = Some(Confirm::Unsaved(then));
+        } else {
+            self.after(then);
+        }
+    }
+
+    pub fn after(&mut self, then: AfterConfirm) {
+        match then {
+            AfterConfirm::NewProject => self.new_project(),
+            AfterConfirm::Open(p) => self.open_project(&p),
+            AfterConfirm::Quit => self.allow_close = true,
+        }
+    }
+
+    pub fn open_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("ProxyForge project", &["pfproj"]).pick_file() {
+            self.guard(AfterConfirm::Open(p));
+        }
+    }
+
+    // ---- card operations ------------------------------------------------------------------------
+    pub fn add_card(&mut self, c: Card) {
+        let pos = self.current_idx().map(|i| i + 1).unwrap_or(self.project.cards.len());
+        let id = c.id.clone();
+        self.project.cards.insert(pos, c);
+        self.select(&id);
+        self.changed();
+    }
+
+    pub fn new_card(&mut self) {
+        let c = self.defaults(Card::default(), false);
+        self.add_card(c);
+        self.tab = editor::Tab::Card;
+    }
+
+    pub fn duplicate(&mut self) {
+        if let Some(i) = self.current_idx() {
+            let c = self.project.cards[i].clone_new();
+            self.add_card(c);
+        }
+    }
+
+    pub fn delete_selected(&mut self, confirmed: bool) {
+        if self.selected.is_empty() {
+            return;
+        }
+        if self.selected.len() > 1 && !confirmed {
+            self.confirm = Some(Confirm::DeleteMany(self.selected.len()));
+            return;
+        }
+        let first = self.project.cards.iter().position(|c| self.selected.contains(&c.id)).unwrap_or(0);
+        let sel = std::mem::take(&mut self.selected);
+        self.project.cards.retain(|c| !sel.contains(&c.id));
+        self.current = None;
+        if !self.project.cards.is_empty() {
+            let id = self.project.cards[first.min(self.project.cards.len() - 1)].id.clone();
+            self.select(&id);
+        }
+        self.changed();
+    }
+
+    pub fn move_card(&mut self, d: i32) {
+        if let Some(i) = self.current_idx() {
+            let j = i as i32 + d;
+            if j >= 0 && (j as usize) < self.project.cards.len() {
+                self.project.cards.swap(i, j as usize);
+                self.anchor = Some(j as usize);
+                self.changed();
+            }
+        }
+    }
+
+    pub fn toggle_done(&mut self) {
+        let sel = self.selected.clone();
+        if sel.is_empty() {
+            return;
+        }
+        let all = self.project.cards.iter().filter(|c| sel.contains(&c.id)).all(|c| c.done);
+        for c in self.project.cards.iter_mut().filter(|c| sel.contains(&c.id)) {
+            c.done = !all;
+        }
+        self.changed();
+        self.toast(format!("Marked {} card(s) as {}.", sel.len(), if all { "not done" } else { "done" }));
+    }
+
+    pub fn export_current_png(&mut self) {
+        let Some(i) = self.current_idx() else { return };
+        let card = self.project.cards[i].clone();
+        let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(format!("{}.png", crate::export::safe_filename(&card.name))).save_file() else {
+            return;
+        };
+        let st = &self.project.settings;
+        let scale = st.export_scale.clamp(1, 6) as f32;
+        let opts = Opts { scale, corners: Corners::Transparent, bleed_px: 0, default_symbol: st.default_set_symbol, art_max: None, folder: self.project.folder() };
+        let r = render::render(&card, &opts);
+        let rgba = crate::gfx::to_rgba(&r.img);
+        match crate::export::write_png_dpi(&p, &rgba, r.img.width(), r.img.height(), crate::export::dpi_for_scale(scale)) {
+            Ok(()) => self.toast(format!("Saved {}", p.display())),
+            Err(e) => self.message("Save PNG", e),
+        }
+    }
+
+    pub fn download_original_art(&mut self, card_id: &str) {
+        let Some(i) = self.idx(card_id) else { return };
+        let c = self.project.cards[i].clone();
+        let folder = self.art_folder();
+        let (tx, rx) = channel();
+        let name = if c.original_name.is_empty() { c.name.clone() } else { c.original_name.clone() };
+        std::thread::spawn(move || {
+            let card = if !c.scryfall_id.is_empty() { scryfall::by_id(&c.scryfall_id) } else { scryfall::named(&name) };
+            let res = card.and_then(|card| {
+                let url = scryfall::art_url(&card, "art_crop", c.face as usize);
+                if url.is_empty() {
+                    return Err("No art available for this card.".to_string());
+                }
+                let set = card["set"].as_str().unwrap_or("").to_string();
+                let artist = card["artist"].as_str().unwrap_or("").to_string();
+                scryfall::download(&url, &folder, &format!("{name} ({set})")).map(|p| (p, artist))
+            });
+            let msg = match res {
+                Ok((p, a)) => JobResult::ArtDownloaded { card_id: c.id.clone(), path: Ok(p), artist: a },
+                Err(e) => JobResult::ArtDownloaded { card_id: c.id.clone(), path: Err(e), artist: String::new() },
+            };
+            let _ = tx.send(msg);
+        });
+        self.jobs.push(Job { label: "Downloading art…".into(), done: Arc::default(), total: 0, rx });
+    }
+
+    pub fn set_art(&mut self, card_id: &str, src: &Path) {
+        let stored = self.project.import_art(src);
+        if let Some(i) = self.idx(card_id) {
+            self.project.cards[i].art_path = stored;
+            self.project.cards[i].crop = None;
+            self.changed();
+        }
+    }
+
+    // ---- background results ------------------------------------------------------------------------
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let mut results = vec![];
+        self.jobs.retain(|j| match j.rx.try_recv() {
+            Ok(r) => {
+                results.push(r);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for r in results {
+            self.on_result(ctx, r);
+        }
+        if !self.jobs.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn on_result(&mut self, ctx: &egui::Context, r: JobResult) {
+        match r {
+            JobResult::TextSizes(v) => {
+                for (id, ratio) in v {
+                    if ratio < SMALL_TEXT {
+                        self.small_text.insert(id, ratio);
+                    } else {
+                        self.small_text.remove(&id);
+                    }
+                }
+            }
+            JobResult::Imported { cards, missing } => {
+                let n = cards.len();
+                let first = cards.first().map(|c| c.id.clone());
+                for c in cards {
+                    let mut c = self.defaults(c, true);
+                    if !c.art_path.is_empty() {
+                        c.art_path = self.project.import_art(Path::new(&c.art_path));
+                    }
+                    self.project.cards.push(c);
+                }
+                if let Some(f) = first {
+                    self.select(&f);
+                }
+                self.changed();
+                self.check_text_sizes();
+                let mut msg = format!("Imported {n} card(s).");
+                if !missing.is_empty() {
+                    msg += &format!("\n\nNot found:\n{}", missing.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+                }
+                self.message("Import", msg);
+            }
+            JobResult::ArtDownloaded { card_id, path, artist } => match path {
+                Ok(p) => {
+                    self.set_art(&card_id, &p);
+                    if let Some(i) = self.idx(&card_id) {
+                        if self.project.cards[i].artist.is_empty() {
+                            self.project.cards[i].artist = artist;
+                        }
+                    }
+                    self.toast("Art downloaded.");
+                }
+                Err(e) => self.toast(e),
+            },
+            JobResult::Exported(r) => match r {
+                Ok((m, p)) => {
+                    self.toast(m.replace('\n', " "));
+                    self.confirm = Some(Confirm::Opened(m, p));
+                }
+                Err(e) => self.message("Export failed", e),
+            },
+            JobResult::Pages(pages, total) => dialogs::open_pages(self, ctx, pages, total),
+            JobResult::Flavors(r) => match r {
+                Ok(map) => {
+                    let n = map.len();
+                    for c in &mut self.project.cards {
+                        if let Some(f) = map.get(&c.id) {
+                            c.original_flavor = f.clone();
+                        }
+                    }
+                    self.changed();
+                    let left = self.project.cards.clone().iter().filter(|c| util::issues(c, true, false).flavor).count();
+                    self.message("Flavor text", format!("Checked {n} card(s).\n\n{left} card(s) still have the real card's flavor text. Pick \u{201c}Original flavor text\u{201d} in the list filter to see them."));
+                }
+                Err(e) => self.message("Flavor text", e),
+            },
+            JobResult::Search(r, more) => dialogs::search_result(self, r, more),
+            JobResult::Thumb(id, r) => dialogs::thumb_result(self, ctx, id, r),
+            JobResult::FillCard(r, replace, art) => dialogs::fill_result(self, r, replace, art),
+            JobResult::Message(m) => self.toast(m),
+        }
+    }
+
+    // ---- preview -------------------------------------------------------------------------------------
+    fn request_preview(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.current_idx() else {
+            self.preview_tex = None;
+            return;
+        };
+        let mut card = self.project.cards[i].clone();
+        if let Some(c) = self.drag_crop {
+            card.crop = Some(c);
+        }
+        let ppp = ctx.pixels_per_point();
+        let key = format!("{}|{}|{}|{:?}", serde_json::to_string(&card).unwrap_or_default(), ppp, self.project.settings.default_set_symbol, self.project.path);
+        if key == self.preview_key {
+            return;
+        }
+        self.preview_key = key;
+        self.preview_gen += 1;
+        let opts = Opts { scale: PREVIEW_SCALE * ppp, corners: Corners::Transparent, bleed_px: 0, default_symbol: self.project.settings.default_set_symbol, art_max: Some(1600), folder: self.project.folder() };
+        let _ = self.preview_tx.send(PreviewJob { seq: self.preview_gen, card, opts });
+    }
+
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        while let Ok(d) = self.preview_rx.try_recv() {
+            latest = Some(d);
+        }
+        if let Some(d) = latest {
+            let img = egui::ColorImage::from_rgba_premultiplied([d.w, d.h], &d.rgba);
+            match &mut self.preview_tex {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => self.preview_tex = Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR)),
+            }
+            self.preview_shown_for = d.id.clone();
+            let was = self.small_text.contains_key(&d.id);
+            if d.ratio < SMALL_TEXT {
+                self.small_text.insert(d.id.clone(), d.ratio);
+            } else if was {
+                self.small_text.remove(&d.id);
+            }
+            let _ = d.seq;
+        }
+    }
+
+    // ---- keyboard ---------------------------------------------------------------------------------------
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
+        let cmd = Modifiers::COMMAND;
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        let hit = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
+        if hit(sc(cs, Key::S)) {
+            self.save_as();
+        } else if hit(sc(cmd, Key::S)) {
+            self.save();
+        }
+        if hit(sc(cs, Key::Z)) || hit(sc(cmd, Key::Y)) {
+            self.redo();
+        } else if hit(sc(cmd, Key::Z)) {
+            self.undo();
+        }
+        if hit(sc(cs, Key::N)) {
+            self.guard(AfterConfirm::NewProject);
+        } else if hit(sc(cmd, Key::N)) {
+            self.new_card();
+        }
+        if hit(sc(cmd, Key::O)) {
+            self.open_dialog();
+        }
+        if hit(sc(cmd, Key::D)) {
+            self.duplicate();
+        }
+        if hit(sc(cmd, Key::F)) {
+            dialogs::open_search(self);
+        }
+        if hit(sc(cmd, Key::P)) {
+            dialogs::open_export(self);
+        }
+        if hit(sc(cmd, Key::E)) {
+            dialogs::open_bulk_edit(self);
+        }
+        if hit(sc(cmd, Key::M)) {
+            self.toggle_done();
+        }
+    }
+
+    // ---- panels -----------------------------------------------------------------------------------------
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.add(egui::Button::new("New project").shortcut_text("Ctrl+Shift+N")).clicked() {
+                    self.guard(AfterConfirm::NewProject);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Open project…").shortcut_text("Ctrl+O")).clicked() {
+                    ui.close();
+                    self.open_dialog();
+                }
+                ui.menu_button("Open recent", |ui| {
+                    let rec: Vec<PathBuf> = self.recent().into_iter().filter(|p| p.exists()).collect();
+                    if rec.is_empty() {
+                        ui.add_enabled(false, egui::Button::new("(no recent projects)"));
+                    }
+                    for p in rec {
+                        let label = format!("{}   — {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p.parent().map(|d| d.display().to_string()).unwrap_or_default());
+                        if ui.button(label).clicked() {
+                            ui.close();
+                            self.guard(AfterConfirm::Open(p));
+                        }
+                    }
+                });
+                if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+                    ui.close();
+                    self.save();
+                }
+                if ui.add(egui::Button::new("Save as…").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    ui.close();
+                    self.save_as();
+                }
+                ui.separator();
+                if ui.button("Import decklist from Scryfall…").clicked() {
+                    ui.close();
+                    dialogs::open_decklist(self);
+                }
+                if ui.button("Import cards from another project…").clicked() {
+                    ui.close();
+                    dialogs::import_project(self);
+                }
+                if ui.button("Import cards from CSV/TSV…").clicked() {
+                    ui.close();
+                    dialogs::import_csv(self);
+                }
+                if ui.button("Import art from a folder…").clicked() {
+                    ui.close();
+                    dialogs::open_bulk_art(self);
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Export for printing…").shortcut_text("Ctrl+P")).clicked() {
+                    ui.close();
+                    dialogs::open_export(self);
+                }
+                if ui.button("Export current card as PNG…").clicked() {
+                    ui.close();
+                    self.export_current_png();
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.close();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.add(egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() {
+                    ui.close();
+                    self.undo();
+                }
+                if ui.add(egui::Button::new("Redo").shortcut_text("Ctrl+Y")).clicked() {
+                    ui.close();
+                    self.redo();
+                }
+            });
+            ui.menu_button("Card", |ui| {
+                if ui.add(egui::Button::new("New card").shortcut_text("Ctrl+N")).clicked() {
+                    ui.close();
+                    self.new_card();
+                }
+                if ui.add(egui::Button::new("Search Scryfall…").shortcut_text("Ctrl+F")).clicked() {
+                    ui.close();
+                    dialogs::open_search(self);
+                }
+                if ui.add(egui::Button::new("Duplicate").shortcut_text("Ctrl+D")).clicked() {
+                    ui.close();
+                    self.duplicate();
+                }
+                if ui.add(egui::Button::new("Delete").shortcut_text("Del")).clicked() {
+                    ui.close();
+                    self.delete_selected(false);
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Move up").shortcut_text("Alt+Up")).clicked() {
+                    ui.close();
+                    self.move_card(-1);
+                }
+                if ui.add(egui::Button::new("Move down").shortcut_text("Alt+Down")).clicked() {
+                    ui.close();
+                    self.move_card(1);
+                }
+                if ui.button("Sort by name").clicked() {
+                    ui.close();
+                    self.project.cards.sort_by_key(|c| c.name.to_lowercase());
+                    self.changed();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Edit many cards at once…").shortcut_text("Ctrl+E")).clicked() {
+                    ui.close();
+                    dialogs::open_bulk_edit(self);
+                }
+                if ui.button("Copy selected cards to another project…").clicked() {
+                    ui.close();
+                    dialogs::copy_to_project(self);
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Mark selected as done / not done").shortcut_text("Ctrl+M")).clicked() {
+                    ui.close();
+                    self.toggle_done();
+                }
+                if ui.button("Look up original flavor text on Scryfall").clicked() {
+                    ui.close();
+                    dialogs::lookup_flavor(self);
+                }
+                if ui.button("Flavor text helper…").clicked() {
+                    ui.close();
+                    dialogs::open_flavor(self);
+                }
+                if ui.button("Check all cards for text that is too small").clicked() {
+                    ui.close();
+                    self.check_text_sizes();
+                    self.toast("Checking text sizes…");
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.checkbox(&mut self.dark, "Dark mode").changed() {
+                    apply_theme(ui.ctx(), self.dark);
+                    save_pref("theme", serde_json::json!(if self.dark { "dark" } else { "light" }));
+                    ui.close();
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Help me… (F1)").clicked() {
+                    ui.close();
+                    self.help_open = true;
+                }
+                if ui.button("Text markup & shortcuts").clicked() {
+                    ui.close();
+                    self.message("Markup", MARKUP_HELP);
+                }
+                ui.separator();
+                if ui.button("Check for updates").clicked() {
+                    ui.close();
+                    self.check_updates(true);
+                }
+                if ui.checkbox(&mut self.auto_update, "Check for updates at startup").changed() {
+                    save_pref("update_check", serde_json::json!(self.auto_update));
+                }
+                if ui.button("Report a problem…").clicked() {
+                    ui.close();
+                    updater::open_url(updater::ISSUES_URL);
+                }
+                ui.separator();
+                if ui.button("About").clicked() {
+                    ui.close();
+                    self.message("About", format!("ProxyForge {}\nProxy card editor using the Magic Set Editor Full Magic Pack frames.\nCard data from Scryfall. For personal, non-commercial use.\n{}", env!("CARGO_PKG_VERSION"), updater::REPO_URL));
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("➕ New card").on_hover_text("Add an empty card (Ctrl+N)").clicked() {
+                self.new_card();
+            }
+            if ui.button("🔍 Search Scryfall").on_hover_text("Find a real card to start from (Ctrl+F)").clicked() {
+                dialogs::open_search(self);
+            }
+            ui.menu_button("📥 Import ⏷", |ui| {
+                if ui.button("Decklist from Scryfall…").clicked() {
+                    ui.close();
+                    dialogs::open_decklist(self);
+                }
+                if ui.button("Art from a folder…").clicked() {
+                    ui.close();
+                    dialogs::open_bulk_art(self);
+                }
+                ui.separator();
+                if ui.button("Cards from another project…").clicked() {
+                    ui.close();
+                    dialogs::import_project(self);
+                }
+                if ui.button("Cards from CSV/TSV…").clicked() {
+                    ui.close();
+                    dialogs::import_csv(self);
+                }
+            });
+            ui.separator();
+            if ui.button("✏ Edit many…").on_hover_text("Change info on many cards at once (Ctrl+E)").clicked() {
+                dialogs::open_bulk_edit(self);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let accent = ui.visuals().hyperlink_color;
+                if ui.add(egui::Button::new(RichText::new("Export for printing").color(Color32::WHITE).strong()).fill(accent)).on_hover_text("PDF or PNG files (Ctrl+P)").clicked() {
+                    dialogs::open_export(self);
+                }
+                if ui.button("Save").on_hover_text("Save the project (Ctrl+S)").clicked() {
+                    self.save();
+                }
+            });
+        });
+    }
+
+    fn card_list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Search");
+            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width((ui.available_width() - 260.0).max(80.0)).hint_text("name, real name or type"));
+            egui::ComboBox::from_id_salt("tfilter").width(100.0).selected_text(self.type_filter.clone()).show_ui(ui, |ui| {
+                for f in util::TYPE_FILTERS {
+                    ui.selectable_value(&mut self.type_filter, f.to_string(), f);
+                }
+            });
+            egui::ComboBox::from_id_salt("pfilter").width(130.0).selected_text(self.progress_filter.clone()).show_ui(ui, |ui| {
+                for f in util::FILTERS {
+                    ui.selectable_value(&mut self.progress_filter, f.to_string(), f);
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let flt = self.filter.trim().to_lowercase();
+        let pf = self.progress_filter.clone();
+        let tf = self.type_filter.clone();
+        let cards = self.project.cards.clone();
+        let mut rows: Vec<(usize, String)> = vec![];
+        for (i, c) in cards.iter().enumerate() {
+            if !flt.is_empty() && !c.name.to_lowercase().contains(&flt) && !c.original_name.to_lowercase().contains(&flt) && !c.type_line.to_lowercase().contains(&flt) {
+                continue;
+            }
+            if !util::type_matches(&tf, c) {
+                continue;
+            }
+            let iss = self.issues(c);
+            if !util::matches(&pf, c, iss) {
+                continue;
+            }
+            rows.push((i, util::status_text(c, iss)));
+        }
+        let ok = if self.dark { Color32::from_rgb(110, 220, 140) } else { Color32::from_rgb(21, 128, 61) };
+        let warn = if self.dark { Color32::from_rgb(251, 191, 36) } else { Color32::from_rgb(180, 83, 9) };
+        let muted = ui.visuals().weak_text_color();
+        let mut clicked: Option<(usize, Modifiers)> = None;
+        let scroll_to = self.editor.scroll_to.take();
+        use egui_extras::{Column, TableBuilder};
+        let mut tb = TableBuilder::new(ui)
+            .auto_shrink([false, false])
+            .striped(true)
+            .resizable(false)
+            .sense(Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::exact(22.0))
+            .column(Column::remainder().at_least(60.0).clip(true))
+            .column(Column::remainder().at_least(50.0).clip(true))
+            .column(Column::exact(118.0))
+            .column(Column::exact(28.0));
+        if let Some(id) = &scroll_to {
+            if let Some(pos) = rows.iter().position(|(i, _)| cards[*i].id == *id) {
+                tb = tb.scroll_to_row(pos, None);
+            }
+        }
+        let mut menu_action: Option<(usize, &'static str)> = None;
+        tb.header(22.0, |mut h| {
+            h.col(|_| {});
+            h.col(|ui| {
+                ui.strong("Proxy name");
+            });
+            h.col(|ui| {
+                ui.strong("Real card");
+            });
+            h.col(|ui| {
+                ui.strong("Type");
+            });
+            h.col(|ui| {
+                ui.strong("×").on_hover_text("Copies to print");
+            });
+        })
+        .body(|body| {
+            body.rows(26.0, rows.len(), |mut row| {
+                let (i, status) = &rows[row.index()];
+                let c = &cards[*i];
+                row.set_selected(self.selected.contains(&c.id));
+                let small = self.small_text.contains_key(&c.id) && !c.done;
+                let col = if small { Some(warn) } else { None };
+                let txt = |t: &str| match col {
+                    Some(cl) => RichText::new(t).color(cl),
+                    None => RichText::new(t),
+                };
+                let (icon, icol) = if small {
+                    ("⚠", warn)
+                } else if status.starts_with('✔') {
+                    ("✔", ok)
+                } else {
+                    ("○", muted)
+                };
+                row.col(|ui| {
+                    ui.add(egui::Label::new(RichText::new(icon).color(icol)).selectable(false)).on_hover_text(status.as_str());
+                });
+                row.col(|ui| {
+                    ui.add(egui::Label::new(txt(&c.name)).truncate().selectable(false)).on_hover_text(status.as_str());
+                });
+                row.col(|ui| {
+                    ui.add(egui::Label::new(RichText::new(&c.original_name).color(muted)).truncate().selectable(false));
+                });
+                row.col(|ui| {
+                    let t = util::card_types(c);
+                    ui.add(egui::Label::new(RichText::new(&t).color(muted)).truncate().selectable(false)).on_hover_text(c.type_line.as_str());
+                });
+                row.col(|ui| {
+                    ui.add(egui::Label::new(RichText::new(c.copies.to_string()).color(muted)).selectable(false));
+                });
+                let resp = row.response();
+                if resp.clicked() {
+                    clicked = Some((*i, ui_mods(&resp)));
+                }
+                if resp.secondary_clicked() && !self.selected.contains(&c.id) {
+                    clicked = Some((*i, Modifiers::NONE));
+                }
+                let idx = *i;
+                resp.context_menu(|ui| {
+                    for (label, act) in [("Duplicate", "dup"), ("Delete", "del"), ("Mark done / not done", "done"), ("Download original art", "art"), ("Move up", "up"), ("Move down", "down")] {
+                        if act == "art" || act == "up" {
+                            ui.separator();
+                        }
+                        if ui.button(label).clicked() {
+                            menu_action = Some((idx, act));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+        if let Some((i, m)) = clicked {
+            let id = cards[i].id.clone();
+            if m.shift {
+                let a = self.anchor.unwrap_or(i);
+                let (lo, hi) = (a.min(i), a.max(i));
+                self.selected = cards[lo..=hi].iter().map(|c| c.id.clone()).collect();
+                self.current = Some(id);
+            } else if m.command {
+                if let Some(p) = self.selected.iter().position(|s| *s == id) {
+                    self.selected.remove(p);
+                } else {
+                    self.selected.push(id.clone());
+                }
+                self.current = Some(id);
+                self.anchor = Some(i);
+            } else {
+                self.current = Some(id.clone());
+                self.selected = vec![id];
+                self.anchor = Some(i);
+            }
+            self.drag_crop = None;
+        }
+        if let Some((i, act)) = menu_action {
+            let id = cards[i].id.clone();
+            match act {
+                "dup" => self.duplicate(),
+                "del" => self.delete_selected(false),
+                "done" => self.toggle_done(),
+                "art" => self.download_original_art(&id),
+                "up" => self.move_card(-1),
+                _ => self.move_card(1),
+            }
+        }
+        // list keys: Up/Down select, Alt+Up/Down reorder, Del deletes
+        let focused_text = ui.ctx().memory(|m| m.focused().is_some());
+        let dialog_open = self.confirm.is_some() || self.dialogs.any_open();
+        if !focused_text && !dialog_open {
+            let (del, alt, nup, ndown) = ui.ctx().input(|i| (i.key_pressed(Key::Delete), i.modifiers.alt, i.num_presses(Key::ArrowUp), i.num_presses(Key::ArrowDown)));
+            let (up, down) = (nup > 0, ndown > 0);
+            if del {
+                self.delete_selected(false);
+            }
+            if alt {
+                if up {
+                    self.move_card(-1);
+                }
+                if down {
+                    self.move_card(1);
+                }
+            } else if (up || down) && !rows.is_empty() {
+                let pos = self.current.as_ref().and_then(|id| rows.iter().position(|(i, _)| cards[*i].id == *id));
+                let next = match pos {
+                    None => 0,
+                    Some(p) => (p as i64 + ndown as i64 - nup as i64).clamp(0, rows.len() as i64 - 1) as usize,
+                };
+                let id = cards[rows[next].0].id.clone();
+                self.select(&id);
+                self.drag_crop = None;
+            }
+        }
+    }
+
+    /// Files dropped on the window: an image becomes the current card's art,
+    /// a .pfproj opens, a .txt/.dec opens in the decklist importer.
+    fn dropped_files(&mut self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            let msg = if self.current.is_some() { "Drop an image to use it as this card's art\nor a project / decklist to open it" } else { "Drop a project or decklist to open it" };
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(22.0), Color32::WHITE);
+        }
+        let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let Some(p) = files.into_iter().next() else { return };
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "pfproj" {
+            self.guard(AfterConfirm::Open(p));
+        } else if ["txt", "dec", "dck"].contains(&ext.as_str()) {
+            dialogs::open_decklist(self);
+            if let (Some(d), Ok(t)) = (self.dialogs.decklist.as_mut(), std::fs::read(&p)) {
+                dialogs::set_decklist_text(d, String::from_utf8_lossy(&t).into_owned());
+            }
+        } else if util::IMAGE_EXT.contains(&ext.as_str()) {
+            match self.current.clone() {
+                Some(id) => {
+                    self.set_art(&id, &p);
+                    self.editor.forget_dims();
+                    self.toast("Art replaced. Drag or scroll on the preview to adjust it.");
+                }
+                None => self.toast("Select a card first, then drop the image on it."),
+            }
+        } else {
+            self.toast("ProxyForge can't open that kind of file.");
+        }
+    }
+
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        let (pw, ph) = (render::BASE_W * PREVIEW_SCALE, render::BASE_H * PREVIEW_SCALE);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(pw, ph), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let cur = self.current_idx();
+        match (&self.preview_tex, cur) {
+            (Some(t), Some(i)) if self.preview_shown_for == self.project.cards[i].id || self.preview_shown_for.is_empty() || true => {
+                painter.image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            _ => {
+                painter.rect_filled(rect, 12.0, ui.visuals().faint_bg_color);
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, if cur.is_none() { "No card selected" } else { "" }, egui::FontId::proportional(14.0), ui.visuals().weak_text_color());
+            }
+        }
+        if let Some(i) = cur {
+            editor::preview_interaction(self, ui, i, rect, &resp);
+        }
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Drag the art to move it • scroll to zoom • double-click to crop").weak().small());
+            ui.horizontal(|ui| {
+                ui.add_space((pw - 300.0).max(0.0) / 2.0);
+                if ui.button("Crop art…").clicked() {
+                    dialogs::open_crop(self, ui.ctx());
+                }
+                if ui.button("Reset crop").clicked() {
+                    if let Some(i) = cur {
+                        self.project.cards[i].crop = None;
+                        self.changed();
+                    }
+                }
+                if ui.button("Save as PNG…").clicked() {
+                    self.export_current_png();
+                }
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let busy: Vec<&Job> = self.jobs.iter().filter(|j| !j.label.is_empty()).collect();
+            if let Some(j) = busy.first() {
+                ui.spinner();
+                let done = j.done.load(std::sync::atomic::Ordering::Relaxed);
+                if j.total > 0 {
+                    ui.add(egui::ProgressBar::new(done as f32 / j.total as f32).desired_width(160.0).text(format!("{done}/{}", j.total)));
+                }
+                ui.label(&j.label);
+            } else {
+                ui.label(&self.status);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let total: i64 = self.project.cards.iter().map(|c| c.copies.max(0)).sum();
+                let cards = self.project.cards.clone();
+                let ready = cards.iter().filter(|c| c.done || !self.issues(c).any()).count();
+                ui.label(RichText::new(format!("{} cards • {ready} ready • {total} to print", cards.len())).weak());
+            });
+        });
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self.project.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
+        let t = format!("{}{name} — ProxyForge", if self.dirty { "• " } else { "" });
+        if t != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
+            self.title = t;
+        }
+    }
+
+    fn autosave(&mut self) {
+        if self.last_autosave.elapsed() < AUTOSAVE {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        if self.dirty && !self.project.cards.is_empty() {
+            let p = self.autosave_path(None);
+            if self.project.write_backup(&p).is_ok() {
+                self.status = "Autosaved.".into();
+            }
+        }
+    }
+}
+
+fn ui_mods(resp: &egui::Response) -> Modifiers {
+    resp.ctx.input(|i| i.modifiers)
+}
+
+impl eframe::App for App {
+    /// Paint any not-yet-drawn area in the panel color instead of black (window/panel resizing).
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // close handling
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty && !self.project.cards.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Confirm::Unsaved(AfterConfirm::Quit));
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.poll_jobs(ctx);
+        self.poll_preview(ctx);
+        self.dropped_files(ctx);
+        self.shortcuts(ctx);
+        self.poll_updates(ctx);
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.help_open = !self.help_open;
+        }
+
+        egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+        if self.update_avail.is_some() && (!self.update_hidden || self.update_dl.is_some()) {
+            let fill = if self.dark { Color32::from_rgb(28, 52, 84) } else { Color32::from_rgb(222, 236, 252) };
+            egui::TopBottomPanel::top("update").frame(egui::Frame::side_top_panel(&ctx.style()).fill(fill).inner_margin(egui::Margin::symmetric(10, 6))).show(ctx, |ui| self.update_bar(ui));
+        }
+        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 8))).show(ctx, |ui| self.toolbar(ui));
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 5))).show(ctx, |ui| self.status_bar(ui));
+        egui::SidePanel::left("list").resizable(true).default_width(470.0).width_range(300.0..=800.0).show(ctx, |ui| {
+            ui.add_space(6.0);
+            self.card_list(ui);
+        });
+        egui::SidePanel::right("preview").resizable(false).exact_width(render::BASE_W * PREVIEW_SCALE + 24.0).show(ctx, |ui| {
+            ui.add_space(8.0);
+            self.preview_panel(ui);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| editor::show(self, ui));
+
+        dialogs::show_all(self, ctx);
+        crate::help::show(self, ctx);
+        if let Some(t) = &self.toast {
+            if Instant::now() > t.until {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        if let Some(t) = self.last_change {
+            if t.elapsed() > Duration::from_millis(700) {
+                self.snapshot();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(750));
+            }
+        }
+        self.request_preview(ctx);
+        self.autosave();
+        self.update_title(ctx);
+    }
+}
+
+pub const MARKUP_HELP: &str = "Rules text markup
+
+{T} {Q}  tap / untap
+{W} {U} {B} {R} {G} {C}  mana
+{1} {2} {X} {10}  generic mana
+{W/U} {2/W} {W/P}  hybrid, two-generic, Phyrexian
+{E} {S}  energy, snow
+~  the card's name (proxy name)
+~~  short name (before the comma)
+<i>text</i>  italic
+<b>text</b>  bold
+(text)  reminder text, italic automatically
+
+Flavor text goes in its own box and is always italic.
+An empty line in the rules text adds paragraph spacing.
+
+Planeswalkers: one ability per row. Leave the cost empty for a static ability.
+4 abilities switch to the tall four-ability frame.
+
+Preview: drag the art to move it, scroll on the art to zoom, double-click to crop.
+
+Shortcuts: Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save, Ctrl+N new card, Ctrl+D duplicate,
+Ctrl+F search Scryfall, Ctrl+E edit many cards, Ctrl+M mark done, Ctrl+P export.";

@@ -1,0 +1,36 @@
+[package]
+name = "proxyforge"
+version = "3.2.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Magic: The Gathering proxy card editor"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui_extras = { version = "0.33", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+fast_image_resize = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+rfd = "0.17"
+arboard = { version = "3", features = ["image-data"] }
+rayon = "1"
+include_dir = "0.7"
+unicode-normalization = "0.1"
+fastrand = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

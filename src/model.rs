@@ -1,0 +1,417 @@
+//! Card and project data, stored as JSON (`.pfproj`), compatible with the Python version.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const COLORS: [&str; 8] = ["W", "U", "B", "R", "G", "M", "A", "C"];
+/// A custom frame color, stored as "#RRGGBB".
+pub fn parse_hex(c: &str) -> Option<[u8; 3]> {
+    let h = c.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+pub fn to_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+pub fn color_name(c: &str) -> &'static str {
+    match c {
+        "W" => "White",
+        "U" => "Blue",
+        "B" => "Black",
+        "R" => "Red",
+        "G" => "Green",
+        "M" => "Gold (multicolor)",
+        "A" => "Artifact",
+        "C" => "Colorless",
+        _ => "",
+    }
+}
+pub const RARITIES: [(&str, &str); 7] = [
+    ("", "None"),
+    ("C", "Common"),
+    ("U", "Uncommon"),
+    ("R", "Rare"),
+    ("M", "Mythic"),
+    ("S", "Special"),
+    ("T", "Token"),
+];
+pub const DEFAULT_COPYRIGHT: &str = "PROXY — NOT FOR SALE";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Ability {
+    pub cost: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Crop {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+impl Default for Crop {
+    fn default() -> Self {
+        Crop { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    }
+}
+
+pub fn new_id() -> String {
+    format!("{:012x}", fastrand::u64(..) & 0xffff_ffff_ffff)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Card {
+    pub id: String,
+    pub name: String,
+    pub original_name: String,
+    pub show_original_name: bool,
+    pub mana_cost: String,
+    pub type_line: String,
+    pub frame: String, // normal | planeswalker | token | designation
+    pub borderless: bool,
+    pub big_symbol: bool,
+    pub color: String,
+    pub color2: String,
+    pub land: bool,
+    pub legendary: bool,
+    pub rules_text: String,
+    pub flavor_text: String,
+    pub power: String,
+    pub toughness: String,
+    pub loyalty: String,
+    pub abilities: Vec<Ability>,
+    pub art_path: String,
+    pub crop: Option<Crop>,
+    pub artist: String,
+    pub set_code: String,
+    pub collector_number: String,
+    pub rarity: String,
+    pub language: String,
+    pub set_symbol_path: String,
+    pub copyright: String,
+    pub auto_italic_reminder: bool,
+    pub center_text: bool,
+    pub name_size: f32,
+    pub type_size: f32,
+    pub text_size: f32,
+    pub copies: i64,
+    pub notes: String,
+    pub scryfall_id: String,
+    pub face: i64,
+    pub original_flavor: String,
+    pub done: bool,
+}
+
+impl Default for Card {
+    fn default() -> Self {
+        Card {
+            id: new_id(),
+            name: "New Card".into(),
+            original_name: String::new(),
+            show_original_name: true,
+            mana_cost: String::new(),
+            type_line: "Creature — Human".into(),
+            frame: "normal".into(),
+            borderless: false,
+            big_symbol: false,
+            color: "W".into(),
+            color2: String::new(),
+            land: false,
+            legendary: false,
+            rules_text: String::new(),
+            flavor_text: String::new(),
+            power: String::new(),
+            toughness: String::new(),
+            loyalty: String::new(),
+            abilities: Vec::new(),
+            art_path: String::new(),
+            crop: None,
+            artist: String::new(),
+            set_code: "PRX".into(),
+            collector_number: String::new(),
+            rarity: String::new(),
+            language: "EN".into(),
+            set_symbol_path: String::new(),
+            copyright: DEFAULT_COPYRIGHT.into(),
+            auto_italic_reminder: true,
+            center_text: false,
+            name_size: 0.0,
+            type_size: 0.0,
+            text_size: 0.0,
+            copies: 1,
+            notes: String::new(),
+            scryfall_id: String::new(),
+            face: 0,
+            original_flavor: String::new(),
+            done: false,
+        }
+    }
+}
+
+impl Card {
+    pub fn is_planeswalker(&self) -> bool {
+        self.frame == "planeswalker"
+    }
+    pub fn clone_new(&self) -> Card {
+        let mut c = self.clone();
+        c.id = new_id();
+        c
+    }
+    /// Fix up values from older files.
+    pub fn migrate(&mut self) {
+        if self.frame == "borderless" {
+            self.frame = "normal".into();
+            self.borderless = true;
+        }
+        if self.frame.is_empty() {
+            self.frame = "normal".into();
+        }
+        if self.id.is_empty() {
+            self.id = new_id();
+        }
+    }
+    pub fn is_token(&self) -> bool {
+        self.frame == "token" || self.frame == "designation" || self.type_line.to_lowercase().contains("token") || self.rarity == "T"
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProjectSettings {
+    pub page_size: String,
+    pub bleed_mm: f32,
+    pub cut_marks: bool,
+    pub gap_mm: f32,
+    pub export_scale: i64,
+    pub default_artist: String,
+    pub default_set_code: String,
+    pub default_language: String,
+    pub default_set_symbol: bool,
+    pub default_copyright: String,
+    pub defaults_on_import: bool,
+    pub cal_measured_w: f32,
+    pub cal_measured_h: f32,
+    pub cal_measured_left: f32,
+    pub cal_measured_top: f32,
+    /// Add a page of card backs after each page of fronts, for double-sided printing.
+    pub print_backs: bool,
+    pub back_image: String,
+    /// Sheet background (hex), e.g. black so a slightly off cut doesn't show white.
+    pub page_color: String,
+    /// Cut mark color (hex).
+    pub cut_color: String,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        ProjectSettings {
+            page_size: "A4".into(),
+            bleed_mm: 0.0,
+            cut_marks: true,
+            gap_mm: 0.0,
+            export_scale: 3,
+            default_artist: String::new(),
+            default_set_code: "PRX".into(),
+            default_language: "EN".into(),
+            default_set_symbol: true,
+            default_copyright: DEFAULT_COPYRIGHT.into(),
+            defaults_on_import: false,
+            cal_measured_w: 150.0,
+            cal_measured_h: 200.0,
+            cal_measured_left: 20.0,
+            cal_measured_top: 20.0,
+            print_backs: false,
+            back_image: String::new(),
+            page_color: "#FFFFFF".into(),
+            cut_color: "#000000".into(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ProjectFile {
+    format: String,
+    version: i64,
+    settings: ProjectSettings,
+    cards: Vec<Card>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_path: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Project {
+    pub cards: Vec<Card>,
+    pub settings: ProjectSettings,
+    pub path: Option<PathBuf>,
+}
+
+impl Project {
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    }
+
+    /// Turn a stored (maybe relative) path into a full one.
+    pub fn resolve(&self, p: &str) -> PathBuf {
+        resolve_in(self.folder().as_deref(), p)
+    }
+
+    /// Copy an image into the project's art folder (if saved) and return the path to store.
+    pub fn import_art(&self, src: &Path) -> String {
+        let Some(folder) = self.folder() else {
+            return src.to_string_lossy().into_owned();
+        };
+        let art_dir = folder.join("art");
+        let _ = fs::create_dir_all(&art_dir);
+        if src.parent().map(|p| same_path(p, &art_dir)).unwrap_or(false) {
+            return rel(&folder, src);
+        }
+        let base = src.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "art.png".into());
+        let (stem, ext) = match base.rfind('.') {
+            Some(i) => (base[..i].to_string(), base[i..].to_string()),
+            None => (base.clone(), String::new()),
+        };
+        let src_bytes = fs::read(src).ok();
+        let mut i = 0;
+        loop {
+            let cand = if i == 0 { art_dir.join(&base) } else { art_dir.join(format!("{stem}_{i}{ext}")) };
+            if cand.exists() {
+                if let (Some(a), Ok(b)) = (&src_bytes, fs::read(&cand)) {
+                    if *a == b {
+                        return rel(&folder, &cand);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if fs::copy(src, &cand).is_ok() {
+                return rel(&folder, &cand);
+            }
+            return src.to_string_lossy().into_owned();
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Project, String> {
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let file: ProjectFile = serde_json::from_str(&text).map_err(|e| format!("Not a ProxyForge project: {e}"))?;
+        let mut p = Project { cards: file.cards, settings: file.settings, path: Some(path.to_path_buf()) };
+        for c in &mut p.cards {
+            c.migrate();
+        }
+        if let Some(orig) = file.original_path {
+            p.path = if orig.is_empty() { None } else { Some(PathBuf::from(orig)) };
+        }
+        Ok(p)
+    }
+
+    fn data(&self, absolute_art: bool, original: Option<String>) -> ProjectFile {
+        let mut cards = self.cards.clone();
+        if absolute_art {
+            for c in &mut cards {
+                if !c.art_path.is_empty() {
+                    c.art_path = self.resolve(&c.art_path).to_string_lossy().into_owned();
+                }
+                if !c.set_symbol_path.is_empty() {
+                    c.set_symbol_path = self.resolve(&c.set_symbol_path).to_string_lossy().into_owned();
+                }
+            }
+        }
+        ProjectFile { format: "proxyforge".into(), version: 1, settings: self.settings.clone(), cards, original_path: original }
+    }
+
+    /// Save to `path`, moving art into the project's art folder. Keeps a `.bak` of the previous file.
+    pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        let old_folder = self.folder();
+        self.path = Some(path.to_path_buf());
+        for i in 0..self.cards.len() {
+            for which in 0..2 {
+                let p = if which == 0 { self.cards[i].art_path.clone() } else { self.cards[i].set_symbol_path.clone() };
+                if p.is_empty() {
+                    continue;
+                }
+                let abs = resolve_in(old_folder.as_deref(), &p);
+                if abs.exists() {
+                    let stored = self.import_art(&abs);
+                    if which == 0 {
+                        self.cards[i].art_path = stored;
+                    } else {
+                        self.cards[i].set_symbol_path = stored;
+                    }
+                }
+            }
+        }
+        if path.exists() {
+            let mut bak = path.as_os_str().to_owned();
+            bak.push(".bak");
+            let _ = fs::copy(path, PathBuf::from(bak));
+        }
+        write_json_atomic(path, &serde_json::to_string_pretty(&self.data(false, None)).map_err(|e| e.to_string())?)
+    }
+
+    /// A recovery copy: art paths made absolute, original location remembered.
+    pub fn write_backup(&self, path: &Path) -> Result<(), String> {
+        let orig = self.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(d) = path.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        write_json_atomic(path, &serde_json::to_string(&self.data(true, Some(orig))).map_err(|e| e.to_string())?)
+    }
+
+    pub fn cards_json(&self) -> String {
+        serde_json::to_string(&self.cards).unwrap_or_default()
+    }
+}
+
+pub fn resolve_in(folder: Option<&Path>, p: &str) -> PathBuf {
+    if p.is_empty() {
+        return PathBuf::new();
+    }
+    let pb = PathBuf::from(p);
+    if pb.is_absolute() {
+        return pb;
+    }
+    // Python projects saved on Windows may contain backslashes; both work here.
+    let norm: PathBuf = p.split(['/', '\\']).collect();
+    match folder {
+        Some(f) => f.join(norm),
+        None => std::env::current_dir().unwrap_or_default().join(norm),
+    }
+}
+
+fn rel(folder: &Path, p: &Path) -> String {
+    match p.strip_prefix(folder) {
+        Ok(r) => r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"),
+        Err(_) => p.to_string_lossy().into_owned(),
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+pub fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Where settings, recent files and recovery copies live.
+pub fn config_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+    home.join(".proxyforge")
+}

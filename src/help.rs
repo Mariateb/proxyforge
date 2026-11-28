@@ -1,0 +1,224 @@
+//! The "Help me" window: short guides by topic.
+
+use crate::app::App;
+use crate::updater;
+use eframe::egui;
+
+pub const TOPICS: &[(&str, &str)] = &[
+    (
+        "Getting started",
+        "ProxyForge makes proxy cards: your own names and art on real Magic cards, printed on sheets ready to cut.
+
+1. Start a card
+   • Search Scryfall (Ctrl+F) to start from a real card: its cost, type and text are filled in for you.
+   • Or Import > Decklist from Scryfall to make a whole deck at once (paste a list like \"1 Sol Ring\").
+   • Or ➕ New card for an empty card.
+
+2. Make it yours
+   • Type your proxy name in Name. The real card's name can be shown in a small banner under it (\"print it\").
+   • Drop an image on the window to use it as the art. Drag and scroll on the preview to place it.
+
+3. Print
+   • Export (Ctrl+P) makes a print-ready PDF. Print it at 100 % / \"actual size\", never \"fit to page\".
+
+Your work is saved in a .pfproj file. Art files stay where they are, so keep them next to the project if you move it to another computer.",
+    ),
+    (
+        "Finding & importing cards",
+        "Search Scryfall (Ctrl+F)
+   Type any part of a card's name. Pick a card to add it, with its text and type.
+
+Decklist from Scryfall
+   Paste a list, one card per line: \"1 Sol Ring\", \"4x Lightning Bolt\", \"1 Sol Ring (C21) 263\".
+   Add your proxy name after \"=\": \"1 Sol Ring = Hakkero\".
+   Section titles like \"Commander:\" or \"Lands\" and lines starting with // are skipped.
+   You can also drop a .txt or .dec file on the window.
+
+Tokens in a decklist
+   Under a \"Tokens:\" line, write a token's name, with Scryfall search filters in brackets to pick the right one:
+   4 Ogre [c:r pow=3 tou=3]    3 Wall [pow=0 tou=4 o:defender]
+
+Other imports (Import menu)
+   • Art from a folder: matches image file names to card names.
+   • Cards from another project, or from a CSV/TSV spreadsheet.
+
+The list on the left can be searched, and filtered by progress and by card type.",
+    ),
+    (
+        "Editing a card",
+        "Card section
+   Name, real card name, mana cost, type line, power/toughness or loyalty.
+
+Text
+   The rules text uses simple markup (Help > Text markup & shortcuts):
+   {T} tap, {2}{U} mana, ~ for the card's own name, <i>italic</i>, (reminder text).
+   An empty line adds a small gap between paragraphs.
+   Flavor text has its own box and is always italic.
+
+Text too small?
+   ProxyForge shrinks text that doesn't fit. Card > Check all cards for text that is too small
+   lists the cards where it got hard to read; shorten the text or the flavor text there.
+
+Many cards at once
+   Select several cards (Ctrl+click, Shift+click) and use ✏ Edit many… (Ctrl+E) to change
+   artist, set code, frame color and more on all of them.
+
+Undo / redo: Ctrl+Z / Ctrl+Y.",
+    ),
+    (
+        "Art",
+        "• Drop an image file on the window, or choose one in the Art tab.
+• On the preview: drag to move the art, scroll to zoom, double-click to crop precisely.
+• Card > Crop art… and Reset crop are also in the right-click menu of the preview.
+• Import > Art from a folder sets art for many cards at once, by file name.
+
+Use large images when you can (at least 700 pixels wide) so prints stay sharp.
+Dungeons have no art.",
+    ),
+    (
+        "Frames, colors & special cards",
+        "Frame styles: Normal, Planeswalker, Token, Saga, Dungeon, Monarch.
+
+Colors
+   Pick a color for each of the two color slots. Two different colors make a two-color frame.
+   \"Custom color…\" accepts any color (picker or hex like #7A3FA0).
+
+Sagas
+   One chapter per line:
+   I — Create a 2/2 red Goblin token.
+   II, III — Draw a card.
+   The reminder line is added automatically if you leave it out.
+
+Dungeons
+   One room per line, with where it leads:
+   Yawning Portal — You gain 1 life. (Leads to: Dungeon Level)
+   Without \"Leads to\", an empty line starts the next floor.
+
+Planeswalkers: one ability per row, leave the cost empty for a static ability.
+Four abilities switch to the tall frame.",
+    ),
+    (
+        "Printing & cutting",
+        "Export (Ctrl+P) > Print-ready PDF. Cards are exactly 63 × 88 mm.
+
+Print at 100 % / \"actual size\". \"Fit to page\" makes the cards too small.
+
+Settings
+   • Bleed: extends each card's edge a little, so a slightly off cut still looks clean.
+   • Gap between cards: space to cut between cards.
+   • Cut marks: lines from the page edge to each card edge, plus a small cross where four cards meet.
+   • Sheet background: the color around the cards and in their rounded corners.
+     Black (with white marks) hides small cutting errors best.
+   • Preview pages… shows the sheets before saving.
+
+Cards print the wrong size?
+   Use Printer calibration in the Export window: print the test page, measure it with a ruler,
+   type what you measured, and every card is corrected.",
+    ),
+    (
+        "Card backs (double-sided)",
+        "In the Export window, under Card backs, tick \"Add a page of card backs\" and choose your back image.
+
+Each page of cards is followed by a page of backs, mirrored so each back lands behind its card.
+Print double-sided and flip on the LONG edge.
+
+If backs come out shifted, check your printer's duplex settings and print one test sheet first.",
+    ),
+    (
+        "Keyboard shortcuts",
+        "Ctrl+N   new card
+Ctrl+D   duplicate card
+Ctrl+F   search Scryfall
+Ctrl+E   edit many cards
+Ctrl+M   mark card done
+Ctrl+S   save
+Ctrl+O   open project
+Ctrl+P   export for printing
+Ctrl+Z / Ctrl+Y   undo / redo
+
+↑ / ↓          previous / next card
+Alt+↑ / Alt+↓  move the card up / down in the list
+Delete         delete the selected cards
+
+Drop an image on the window: art for the selected card.
+Drop a .pfproj: open it. Drop a .txt/.dec decklist: import it.",
+    ),
+    (
+        "Updates",
+        "ProxyForge checks for a new version when it starts (you can turn this off in the Help menu).
+
+When one is available, a bar appears at the top: click Update now. ProxyForge saves your project,
+downloads the new version, replaces itself and restarts. Nothing to install.
+
+You can also use Help > Check for updates, or download releases from the GitHub page.",
+    ),
+    (
+        "Troubleshooting",
+        "\"Windows protected your PC\"
+   ProxyForge isn't digitally signed. Click \"More info\" then \"Run anyway\".
+
+Scryfall search doesn't work
+   Check your internet connection. Scryfall may also be briefly down; try again later.
+
+The program closed unexpectedly
+   A crash.log file is saved in your settings folder (button below). Send it with your report.
+   Unsaved work is recovered from the autosave the next time you start.
+
+Cards print too small or shifted
+   Print at 100 %, then use Printer calibration (see Printing & cutting).
+
+Update fails
+   If ProxyForge is in a protected folder (like Program Files), move it to Documents or the Desktop,
+   or download the new version from the GitHub page.",
+    ),
+];
+
+pub fn show(app: &mut App, ctx: &egui::Context) {
+    if !app.help_open {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Help")
+        .open(&mut open)
+        .collapsible(false)
+        .default_size([760.0, 520.0])
+        .min_width(560.0)
+        .default_pos(ctx.content_rect().center() - egui::vec2(380.0, 260.0))
+        .show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(190.0);
+                    for (i, (title, _)) in TOPICS.iter().enumerate() {
+                        if ui.selectable_label(app.help_topic == i, *title).clicked() {
+                            app.help_topic = i;
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    if ui.button("🐞 Report a problem…").on_hover_text("Opens the GitHub issues page").clicked() {
+                        updater::open_url(updater::ISSUES_URL);
+                    }
+                    if ui.button("📁 Settings & crash log folder").clicked() {
+                        updater::open_folder(&crate::model::config_dir());
+                    }
+                    if ui.button("🌐 ProxyForge on GitHub").clicked() {
+                        updater::open_url(updater::REPO_URL);
+                    }
+                    ui.add_space(6.0);
+                    ui.weak(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                });
+                ui.separator();
+                let (title, body) = TOPICS[app.help_topic.min(TOPICS.len() - 1)];
+                ui.vertical(|ui| {
+                    ui.heading(title);
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().id_salt(("help", app.help_topic)).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.label(egui::RichText::new(body).size(14.0));
+                    });
+                });
+            });
+        });
+    if !open {
+        app.help_open = false;
+    }
+}

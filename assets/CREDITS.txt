@@ -1,0 +1,11 @@
+Frame images, mana symbols and fonts in this folder come from the
+Magic Set Editor "Full Magic Pack" (https://github.com/MagicSetEditorPacks/Full-Magic-Pack),
+used here unmodified for personal, non-commercial proxy making.
+All Magic: The Gathering card frames, symbols and names are trademarks of Wizards of the Coast.
+
+Borderless frames:
+- borderless/borderless_mask.png from magic-m15-altered.mse-style (Full Magic Pack)
+- pw_borderless/* from magic-m15-mainframe-planeswalker.mse-style (Full Magic Pack)
+- designation/* from magic-monarch-emblem.mse-style (Full Magic Pack)
+- dungeon/* from magic-m15-dungeons.mse-style (Full Magic Pack); frames, wall textures and
+  floor converted to JPEG, grids and arrow unchanged
