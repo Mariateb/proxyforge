@@ -4,7 +4,7 @@
 use crate::app::{App, save_pref};
 use crate::editor::{hint, section};
 use crate::gfx::{self, Gray, Img};
-use crate::model::{self, Card, Project};
+use crate::model::{Card, Project};
 use crate::text::{self, FontKind};
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle, Vec2};
 use serde_json::Value;
@@ -20,11 +20,12 @@ pub struct Tools {
     pub symbol: Option<SymbolDlg>,
     pub preset_name: Option<String>,
     pub prints: Option<PrintsDlg>,
+    pub unused: Option<Vec<std::path::PathBuf>>,
 }
 
 impl Tools {
     pub fn any_open(&self) -> bool {
-        self.rename.is_some() || self.stats || self.decklist.is_some() || self.symbol.is_some() || self.preset_name.is_some() || self.prints.is_some()
+        self.rename.is_some() || self.stats || self.decklist.is_some() || self.symbol.is_some() || self.preset_name.is_some() || self.prints.is_some() || self.unused.is_some()
     }
 }
 
@@ -129,7 +130,7 @@ fn rename_ui(app: &mut App, ctx: &egui::Context, d: &mut RenameDlg) -> bool {
                 egui::Grid::new("rn").num_columns(3).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
                     for (i, n) in &found {
                         ui.label(RichText::new(&cards[*i].original_name).weak());
-                        ui.label("→");
+                        ui.label("->");
                         ui.label(n);
                         ui.end_row();
                     }
@@ -146,7 +147,7 @@ fn rename_ui(app: &mut App, ctx: &egui::Context, d: &mut RenameDlg) -> bool {
                         app.project.cards[*i].name = n.clone();
                     }
                     app.changed();
-                    app.toast(format!("Renamed {} card(s).", found.len()));
+                    app.toast_undo(format!("Renamed {} card(s).", found.len()));
                     close = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -207,7 +208,7 @@ pub fn apply_preset_to_selection(app: &mut App, name: &str) {
         n += 1;
     }
     app.changed();
-    app.toast(format!("Applied \u{201c}{name}\u{201d} to {n} card(s)."));
+    app.toast_undo(format!("Applied \u{201c}{name}\u{201d} to {n} card(s)."));
 }
 
 pub fn delete_preset(app: &mut App, name: &str) {

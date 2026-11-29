@@ -783,8 +783,43 @@ fn export_cards(app: &App, scope: u8) -> Vec<Card> {
     }
 }
 
+/// Folder and file name to suggest when saving an export: the last folder used, and the
+/// project (and deck) name.
+fn export_target(app: &App, ext: &str) -> (PathBuf, String) {
+    let dir = crate::app::prefs()["export_dir"].as_str().map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| app.project.folder()).unwrap_or_default();
+    let mut name = app.project.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "proxies".into());
+    if let Some(dk) = &app.deck {
+        name = format!("{name} - {dk}");
+    }
+    (dir, format!("{name}.{ext}"))
+}
+
+fn remember_dir(p: &Path) {
+    if let Some(d) = p.parent() {
+        crate::app::save_pref("export_dir", serde_json::json!(d.to_string_lossy()));
+    }
+}
+
 fn run_export(app: &mut App, d: &ExportDlg) -> bool {
     let cards = export_cards(app, d.scope);
+    run_export_cards(app, d, cards, None)
+}
+
+/// A single copy of the current card on its own page, to check colors and size.
+fn run_test_card(app: &mut App, d: &ExportDlg) -> bool {
+    let Some(i) = app.current_idx() else { return false };
+    let mut c = app.project.cards[i].clone();
+    c.copies = 1;
+    c.back_only = false;
+    let mut cards = vec![c.clone()];
+    if let Some(b) = export::back_face(&app.project, &c) {
+        cards.push(b.clone());
+    }
+    let name = format!("test - {}.pdf", c.name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], ""));
+    run_export_cards(app, d, cards, Some(name))
+}
+
+fn run_export_cards(app: &mut App, d: &ExportDlg, cards: Vec<Card>, test_name: Option<String>) -> bool {
     if cards.is_empty() {
         return false;
     }
@@ -793,12 +828,16 @@ fn run_export(app: &mut App, d: &ExportDlg) -> bool {
         app.pending_printed = cards.iter().filter(|c| !c.back_only).map(|c| (c.id.clone(), c.print_fingerprint())).collect();
     }
     let project = app.project.clone();
-    let start_dir = project.folder().unwrap_or_default();
-    if d.pdf {
-        let Some(out) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("proxies.pdf").set_directory(&start_dir).save_file() else {
+    let (start_dir, fname) = export_target(app, "pdf");
+    if d.pdf || test_name.is_some() {
+        let Some(out) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(test_name.clone().unwrap_or(fname)).set_directory(&start_dir).save_file() else {
             return false;
         };
         let out = if out.extension().is_none() { out.with_extension("pdf") } else { out };
+        remember_dir(&out);
+        if test_name.is_some() {
+            app.pending_printed.clear();
+        }
         let n = cards.len();
         spawn(app, "Rendering cards for the PDF…", n, move |done| {
             JobResult::Exported(export::export_pdf(&project, &cards, &out, Some(done)).map(|n| (format!("Exported {n} card image(s) to\n{}", out.display()), out.clone())))
@@ -807,6 +846,7 @@ fn run_export(app: &mut App, d: &ExportDlg) -> bool {
         let Some(folder) = rfd::FileDialog::new().set_title("Folder for the PNG files").set_directory(&start_dir).pick_folder() else {
             return false;
         };
+        crate::app::save_pref("export_dir", serde_json::json!(folder.to_string_lossy()));
         let corners = match d.corners {
             1 => Corners::Transparent,
             2 => Corners::Square,
@@ -1039,7 +1079,7 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
                                 });
                             });
                             hint(ui, "Print double-sided and flip on the LONG edge: each back page is mirrored so backs land behind their cards.");
-                            if ui.button("🖨 Duplex test sheet…").on_hover_text("Two numbered pages to check that your printer lines up both sides").clicked() {
+                            if ui.button("Duplex test sheet…").on_hover_text("Two numbered pages to check that your printer lines up both sides").clicked() {
                                 duplex_test = true;
                             }
                         });
@@ -1131,7 +1171,13 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
             } else {
                 format!("~{:.0} dpi PNG files", export::dpi_for_scale(d.st.export_scale as f32))
             };
-            ui.label(RichText::new(info).weak());
+            ui.vertical(|ui| {
+                ui.label(RichText::new(info).weak());
+                if let Some(last) = app.project.settings.print_log.last() {
+                    let all = app.project.settings.print_log.iter().rev().take(12).cloned().collect::<Vec<_>>().join("\n");
+                    ui.label(RichText::new(format!("Last printed: {last}")).weak().small()).on_hover_text(format!("Print history\n{all}"));
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let accent = ui.visuals().hyperlink_color;
                 let st = d.st.clone();
@@ -1144,6 +1190,12 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
                 if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(80.0, 30.0))).clicked() {
                     store_settings(app, &st);
                     close = true;
+                }
+                if d.pdf && ui.add_enabled(app.current.is_some(), egui::Button::new("Test with this card").min_size(Vec2::new(0.0, 30.0))).on_hover_text("One copy of the selected card on a page, to check colors and size before using card stock").clicked() {
+                    store_settings(app, &st);
+                    if run_test_card(app, d) {
+                        close = true;
+                    }
                 }
             });
         });
@@ -1236,7 +1288,7 @@ fn tokens_ui(app: &mut App, ctx: &egui::Context, d: &mut TokenPairDlg) -> bool {
                 if ui.add_enabled(!summary.is_empty(), egui::Button::new(RichText::new("Make them two-sided").strong().color(Color32::WHITE)).fill(accent)).clicked() {
                     app.project.cards = preview.clone();
                     app.changed();
-                    app.toast("Tokens are now two-sided. Undo with Ctrl+Z.");
+                    app.toast_undo("Tokens are now two-sided.");
                     close = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -1988,7 +2040,7 @@ pub fn import_csv(app: &mut App) {
     }
     app.changed();
     app.check_text_sizes();
-    app.toast(format!("Imported {n} card(s) from {}. Use Search → Fill current card to pull rules text.", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()));
+    app.toast(format!("Imported {n} card(s) from {}. Use Search > Fill current card to pull rules text.", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()));
 }
 
 pub fn copy_to_project(app: &mut App) {
@@ -2251,7 +2303,7 @@ pub fn show_all(app: &mut App, ctx: &egui::Context) {
     }
     confirm_ui(app, ctx);
     // toast
-    if let Some(t) = &app.toast {
+    if let Some(t) = app.toast.as_ref().filter(|t| !t.undo) {
         let txt = t.text.clone();
         egui::Area::new(egui::Id::new("toast")).anchor(Align2::CENTER_BOTTOM, [0.0, -44.0]).interactable(false).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {

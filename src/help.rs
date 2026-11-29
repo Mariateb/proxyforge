@@ -202,6 +202,36 @@ Pack project into a .zip (File menu)
    The project and every picture in one file. On another computer: File > Open packed project.",
     ),
     (
+        "Little helpers",
+        "Card list
+   • Click a column title to sort by it (click again to reverse, a third time to go back).
+   • Drag a row to move the card. Change copies right in the list.
+   • 🕘 lists the cards you looked at last.
+   • With several cards selected, the right side shows what you can change on all of them at once.
+
+While typing
+   • Under the mana cost: the symbols as they will print, and the mana value.
+   • Under the rules text: unknown symbols like {qq} and words that look misspelled.
+   • Swap next to the name exchanges your name and the real card's name.
+
+Big preview (F11)
+   • Hover the card to magnify it. \"Actual size\" shows it at print size (measure once with a ruler to set it).
+   • Compare puts another card next to it.
+
+Files
+   • Each save keeps the last 5 versions in a \"ProxyForge backups\" folder next to the project
+     (File > Open backups folder).
+   • File > Find missing art looks for moved images in a folder you choose.
+   • File > Clean up unused art moves images no card uses into art/unused.
+
+Printing
+   • The Export window remembers the folder you saved to last, and names the file after the project.
+   • \"Test with this card\" prints one copy of the selected card to check size and colors.
+   • \"Last printed\" shows the print history of the project.
+
+View > Interface size makes everything bigger or smaller.",
+    ),
+    (
         "Keyboard shortcuts",
         "Ctrl+N   new card
 Ctrl+D   duplicate card
@@ -215,7 +245,14 @@ Ctrl+Z / Ctrl+Y   undo / redo
 
 ↑ / ↓          previous / next card
 Alt+↑ / Alt+↓  move the card up / down in the list
-Delete         delete the selected cards
+Delete         delete the selected cards (a message offers Undo)
+
+Ctrl+K         command palette: type what you want to do, or a card name
+Ctrl+A         select every card in the list
+Ctrl+C / Ctrl+V   copy / paste cards (also between two ProxyForge windows)
+Ctrl+Shift+C / Ctrl+Shift+V   copy / paste a card's look onto other cards
++ / -          one more / one less copy of the selected cards
+F11            big preview (Esc closes it)
 
 Drop an image on the window: art for the selected card.
 Drop a .pfproj: open it. Drop a .txt/.dec decklist: import it.",

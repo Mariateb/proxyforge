@@ -283,6 +283,8 @@ pub struct ProjectSettings {
     pub bleed_style: String,
     /// Order of the cards on the sheets.
     pub sort: String,
+    /// "date — n cards — file" for each PDF saved, newest last.
+    pub print_log: Vec<String>,
     /// Sheet background (hex), e.g. black so a slightly off cut doesn't show white.
     pub page_color: String,
     /// Cut mark color (hex).
@@ -312,6 +314,7 @@ impl Default for ProjectSettings {
             decks: Vec::new(),
             bleed_style: "stretch".into(),
             sort: String::new(),
+            print_log: Vec::new(),
             page_color: "#FFFFFF".into(),
             cut_color: "#000000".into(),
         }

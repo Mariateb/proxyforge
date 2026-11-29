@@ -168,3 +168,9 @@ pub fn parse_cost(cost: &str) -> Vec<String> {
     }
     out
 }
+
+/// Does `{code}` have a symbol picture (numbers count)?
+pub fn is_known(code: &str) -> bool {
+    let (f, t) = symbol_file(code, "mana_small");
+    !(f == "mana_circle.png" && t.map(|x| !is_number(&x)).unwrap_or(false))
+}

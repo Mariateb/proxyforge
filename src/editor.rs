@@ -85,6 +85,142 @@ pub struct BackInfo {
     presets: Vec<String>,
     /// How many cards a preset would be applied to.
     targets: usize,
+    /// Words the project uses on purpose (spell check skips them).
+    words: std::collections::HashSet<String>,
+}
+
+/// What you can do with several selected cards at once.
+fn many_selected(app: &mut App, ui: &mut Ui) {
+    let sel = app.selected_cards();
+    let n = sel.len();
+    let copies: i64 = sel.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        section(ui, &format!("{n} cards selected"), |ui| {
+            ui.label(RichText::new(format!("{copies} printed copies • Ctrl+click or Shift+click in the list to change the selection")).weak().small());
+            ui.add_space(8.0);
+            let bw = ((ui.available_width() - 12.0) / 3.0).floor();
+            egui::Grid::new("manyb").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
+                let b = |ui: &mut Ui, t: &str| ui.add(egui::Button::new(t).truncate().min_size(egui::vec2(bw, 30.0))).clicked();
+                if b(ui, "✏ Edit many…") {
+                    crate::dialogs::open_bulk_edit(app);
+                }
+                if b(ui, "✔ Mark done") {
+                    app.toggle_done();
+                }
+                if b(ui, "🗑 Delete") {
+                    app.delete_selected(false);
+                }
+                ui.end_row();
+                if b(ui, "Paste style") {
+                    app.paste_style();
+                }
+                if b(ui, "📋 Copy cards") {
+                    crate::qol::copy_cards(app, ui.ctx());
+                }
+                if b(ui, "Two-sided tokens…") {
+                    crate::dialogs::open_token_pairs(app);
+                }
+                ui.end_row();
+                if b(ui, "+1 copy") {
+                    app.add_copies(1);
+                }
+                if b(ui, "−1 copy") {
+                    app.add_copies(-1);
+                }
+                if b(ui, "⛶ Big preview") {
+                    crate::qol::open_viewer(app);
+                }
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if !app.presets.is_empty() {
+                    ui.menu_button("Apply a preset ⏷", |ui| {
+                        let names: Vec<String> = app.presets.iter().map(|(n, _)| n.clone()).collect();
+                        for p in names {
+                            if ui.button(&p).clicked() {
+                                crate::tools::apply_preset_to_selection(app, &p);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                let decks = app.deck_names();
+                if !decks.is_empty() {
+                    ui.menu_button("Move to deck ⏷", |ui| {
+                        for d in decks.iter().cloned().chain(std::iter::once(String::new())) {
+                            if ui.button(if d.is_empty() { "No deck".to_string() } else { d.clone() }).clicked() {
+                                let ids = app.selected.clone();
+                                for c in app.project.cards.iter_mut().filter(|c| ids.contains(&c.id)) {
+                                    c.deck = d.clone();
+                                }
+                                app.changed();
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        section(ui, "In the selection", |ui| {
+            for c in sel.iter().take(40) {
+                ui.horizontal(|ui| {
+                    if ui.link(&c.name).on_hover_text("Open only this card").clicked() {
+                        let id = c.id.clone();
+                        app.select(&id);
+                    }
+                    ui.label(RichText::new(format!("{} • ×{}", c.type_line, c.copies)).weak().small());
+                });
+            }
+            if n > 40 {
+                ui.label(RichText::new(format!("…and {} more", n - 40)).weak());
+            }
+        });
+    });
+}
+
+/// Mana symbols as they'll print, under the mana cost box.
+fn mana_preview(ui: &mut Ui, cost: &str) {
+    static TEX: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, egui::TextureHandle>>> = std::sync::LazyLock::new(Default::default);
+    let codes = crate::symbols::parse_cost(cost);
+    if codes.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for code in codes {
+            let t = {
+                let mut m = TEX.lock().unwrap();
+                m.entry(code.clone())
+                    .or_insert_with(|| {
+                        let img = crate::symbols::symbol(&code, 40, false);
+                        let ci = egui::ColorImage::from_rgba_premultiplied([img.width() as usize, img.height() as usize], img.data());
+                        ui.ctx().load_texture(format!("sym{code}"), ci, egui::TextureOptions::LINEAR)
+                    })
+                    .clone()
+            };
+            let sz = t.size_vec2();
+            ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(18.0 * sz.x / sz.y, 18.0))).on_hover_text(format!("{{{code}}}"));
+        }
+        let mv = crate::tools::mana_value(cost);
+        ui.label(RichText::new(format!("  mana value {mv}")).weak().small());
+    });
+}
+
+/// Unknown {symbols} and likely typos, under a text box.
+fn text_checks(ui: &mut Ui, text: &str, words: &std::collections::HashSet<String>) {
+    let warn = if ui.visuals().dark_mode { Color32::from_rgb(240, 170, 70) } else { Color32::from_rgb(180, 90, 0) };
+    let bad = crate::qol::unknown_symbols(text);
+    if !bad.is_empty() {
+        ui.label(RichText::new(format!("⚠ Unknown symbol: {} (Help > Text markup lists them)", bad.join(" "))).color(warn).small());
+    }
+    let t = crate::qol::typos(text, words);
+    if !t.is_empty() {
+        let shown: Vec<String> = t.iter().take(6).cloned().collect();
+        ui.label(RichText::new(format!("Possible typo: {}{}", shown.join(", "), if t.len() > 6 { " …" } else { "" })).color(warn).small())
+            .on_hover_text("Words that aren't in the dictionary. Names and capitalized words are skipped.");
+    }
 }
 
 fn card_label(c: &Card) -> String {
@@ -239,6 +375,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
         return;
     };
+    if app.selected.len() > 1 {
+        many_selected(app, ui);
+        return;
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -247,6 +387,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let txt = RichText::new(label).size(14.5);
             if ui.add(egui::Button::new(if sel { txt.strong() } else { txt }).selected(sel).min_size(egui::vec2(96.0, 30.0)).corner_radius(8)).clicked() {
                 app.tab = t;
+                crate::app::save_pref("tab", serde_json::json!(match t {
+                    Tab::Card => "card",
+                    Tab::Art => "art",
+                    Tab::Details => "details",
+                }));
             }
         }
         if app.project.cards[i].done {
@@ -265,6 +410,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         fronts: app.project.cards.iter().filter(|x| x.back == c.id && x.id != c.id).map(|x| (x.id.clone(), card_label(x))).collect(),
         presets: app.presets.iter().map(|(n, _)| n.clone()).collect(),
         targets: app.selected.len().max(1),
+        words: crate::qol::project_words(&app.project.cards),
     };
     let st = &mut app.editor;
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("editor", tab as u8)).show(ui, |ui| {
@@ -353,18 +499,26 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
         ui.add_space(6.0);
         field(ui, "Real card name", |ui| {
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 90.0).max(120.0);
+                let w = (ui.available_width() - 124.0).max(120.0);
                 short(ui, &mut c.original_name, w);
+                if ui.small_button("Swap").on_hover_text("Swap the proxy name and the real card name").clicked() {
+                    std::mem::swap(&mut c.name, &mut c.original_name);
+                }
                 ui.checkbox(&mut c.show_original_name, "print it").on_hover_text("Print the real name in a banner under the title");
             });
         });
         ui.add_space(6.0);
         ui.horizontal_top(|ui| {
             let w = ui.available_width();
-            ui.allocate_ui(egui::vec2(w - 150.0, 50.0), |ui| {
+            ui.allocate_ui(egui::vec2(w - 150.0, 80.0), |ui| {
                 field(ui, "Mana cost", |ui| {
                     let r = ui.add(TextEdit::singleline(&mut c.mana_cost).margin(egui::Margin::symmetric(6, 4)).id(Field::Mana.id()).desired_width(ui.available_width()).hint_text("{2}{U}{R}"));
                     track(st, &r, Field::Mana);
+                    mana_preview(ui, &c.mana_cost);
+                    let bad = crate::qol::unknown_symbols(&c.mana_cost);
+                    if !bad.is_empty() {
+                        ui.label(RichText::new(format!("⚠ Unknown symbol: {}", bad.join(" "))).color(Color32::from_rgb(220, 140, 40)).small());
+                    }
                 });
             });
             ui.add_space(8.0);
@@ -490,7 +644,7 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
         },
     );
     back_side(ui, c, actions, backs);
-    card_text(ui, st, c, actions);
+    card_text(ui, st, c, actions, &backs.words);
 }
 
 fn back_side(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, backs: &BackInfo) {
@@ -528,7 +682,7 @@ fn back_side(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, backs: &BackI
     });
 }
 
-fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>) {
+fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>, words: &std::collections::HashSet<String>) {
     if c.is_planeswalker() {
         section(ui, "Abilities", |ui| {
             symbol_bar(ui, actions);
@@ -541,8 +695,11 @@ fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<
                 ui.end_row();
                 for (k, ab) in rows.iter_mut().enumerate() {
                     ui.add(TextEdit::singleline(&mut ab.cost).margin(egui::Margin::symmetric(6, 4)).desired_width(46.0).hint_text("+1"));
-                    let r = ui.add(TextEdit::multiline(&mut ab.text).id(Field::Ability(k).id()).desired_rows(3).desired_width(ui.available_width()));
-                    track(st, &r, Field::Ability(k));
+                    ui.vertical(|ui| {
+                        let r = ui.add(TextEdit::multiline(&mut ab.text).id(Field::Ability(k).id()).desired_rows(3).desired_width(ui.available_width()));
+                        track(st, &r, Field::Ability(k));
+                        text_checks(ui, &ab.text, words);
+                    });
                     ui.end_row();
                 }
             });
@@ -567,6 +724,7 @@ fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<
             }
             let r = ui.add(TextEdit::multiline(&mut c.rules_text).id(Field::Rules.id()).desired_rows(7).desired_width(ui.available_width()));
             track(st, &r, Field::Rules);
+            text_checks(ui, &c.rules_text, words);
             if c.frame != "saga" && c.frame != "dungeon" {
                 ui.add_space(6.0);
                 label_row(ui, "Flavor text", |ui| {
@@ -576,10 +734,11 @@ fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<
                 });
                 let r = ui.add(TextEdit::multiline(&mut c.flavor_text).id(Field::Flavor.id()).desired_rows(3).desired_width(ui.available_width()));
                 track(st, &r, Field::Flavor);
+                text_checks(ui, &c.flavor_text, words);
             }
         });
     }
-    hint(ui, "~ = the card's name • {T} tap • {2}{W} mana • <i>italic</i> • (reminder text) is italic automatically. Help → Text markup has the full list.");
+    hint(ui, "~ = the card's name • {T} tap • {2}{W} mana • <i>italic</i> • (reminder text) is italic automatically. Help > Text markup has the full list.");
 }
 
 fn art_info(app: &mut App, c: &Card, exists: bool) -> String {

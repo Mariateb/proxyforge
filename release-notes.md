@@ -1,19 +1,32 @@
-**New in 3.5.0**
+**New in 3.6.0: lots of small things that make ProxyForge quicker to use**
 
-**Real cards next to your proxies**
-- Real card pictures: in Search Scryfall or Import decklist, choose "Real card picture" for cards you don't need to customize (basic lands, staples). They print as the official image, on the same sheets as your proxies.
-- Your own ready-made images (MPCFill, print-shop files): Art tab > "A whole card". Tick "has a print bleed edge" and the extra border is trimmed.
-- Print picker: Art tab > Printings… (or right-click a card) shows every printing with its picture; pick the art you want.
+**Card list**
+- Ctrl+A selects every card. Ctrl+C / Ctrl+V copy and paste cards, even into another project.
+- + and − change the number of copies of the selected cards.
+- Drag a card to move it. Click a column title to sort by it.
+- With several cards selected, the right side shows what you can do to all of them at once.
+- 🕘 shows the cards you looked at last.
+
+**Editing**
+- Under the mana cost: the symbols as they'll print, and the mana value.
+- Under the rules text: warnings for unknown symbols like {qq} and for words that look misspelled.
+- Swap exchanges your proxy name and the real card's name.
+- Copy a card's look and paste it onto other cards (Ctrl+Shift+C / Ctrl+Shift+V).
+- ProxyForge opens on the tab you used last.
+
+**Preview**
+- Big preview (F11): hover the card to magnify it, compare it with another card, or see it at actual print size.
+
+**Files**
+- Each save keeps the last 5 versions in a "ProxyForge backups" folder (File > Open backups folder).
+- File > Find missing art finds images that were moved. File > Clean up unused art tidies the art folder.
 
 **Printing**
-- Bleed style: stretch the edge, mirror it (best on borderless art) or black.
-- Card order: as in the list, or by type, color, mana value, name, real name or rarity. The commander goes first, tokens last.
+- The Export window remembers the folder you saved to, and names the file after the project and deck.
+- "Test with this card" prints one copy of the selected card.
+- "Last printed" shows when and what you printed before.
 
-**Commander checks** (View > Deck stats)
-- Mark your commander (right-click > Set as commander). Checks 100 cards, singleton, color identity and Game Changers for your bracket.
-
-**Fixes and polish**
-- Fixed the card list breaking (and refusing to resize) with the "Original flavor text" filter.
-- Empty list now says why, with a "Clear filters" button.
-- Edit many can now change the look, color, frame art and deck.
-- Redesigned Search Scryfall and Import decklist windows, tidier Art tab, clearer tabs, and the same main-button style in every window.
+**Everywhere**
+- Deleting cards or pasting a style shows a message with Undo.
+- View > Interface size makes everything bigger or smaller.
+- Command palette (Ctrl+K): type what you want to do, or a card's name to jump to it.

@@ -21,6 +21,8 @@ then print them on sheets ready to cut.
 - Several decks per project, deck stats with Commander checks, decklist export, rename from a list, duplicate warnings.
 - Card presets, showcase frames, text colors, art adjustments, a set symbol maker.
 - Pack a project with all its pictures into one .zip to share it.
+- Quick to use: command palette (Ctrl+K), copy/paste cards and styles, drag to reorder, sortable list,
+  big preview with magnifier and real-size view, spell check, automatic backups, missing-art finder.
 - Updates itself: when a new version is out, click **Update now**.
 - Help built in (F1).
 

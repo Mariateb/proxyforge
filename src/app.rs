@@ -55,6 +55,8 @@ struct PreviewDone {
 pub struct Toast {
     pub text: String,
     pub until: Instant,
+    /// Show an Undo button with it.
+    pub undo: bool,
 }
 
 pub enum Confirm {
@@ -118,6 +120,14 @@ pub struct App {
     pub pending_printed: Vec<(String, String)>,
     /// Saved card style presets (shared by all projects).
     pub presets: Vec<(String, serde_json::Value)>,
+    pub viewer: Option<crate::qol::Viewer>,
+    pub palette: Option<crate::qol::Palette>,
+    pub style_clip: Option<serde_json::Value>,
+    /// Cards opened lately, newest first.
+    pub recent_cards: Vec<String>,
+    /// Card list sorted by a column (view only): (column, ascending).
+    list_sort: Option<(u8, bool)>,
+    drag_row: Option<String>,
     pub help_open: bool,
     pub help_topic: usize,
     auto_update: bool,
@@ -175,6 +185,9 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let dark = prefs()["theme"].as_str() == Some("dark");
         apply_theme(&ctx, dark);
+        if let Some(z) = prefs()["zoom"].as_f64() {
+            ctx.set_zoom_factor(z as f32);
+        }
         // preview worker: renders the latest requested card, off the UI thread
         let (tx, jrx) = channel::<PreviewJob>();
         let (dtx, rx) = channel::<PreviewDone>();
@@ -196,7 +209,11 @@ impl App {
             selected: vec![],
             anchor: None,
             dirty: false,
-            tab: editor::Tab::Card,
+            tab: match prefs()["tab"].as_str() {
+                Some("art") => editor::Tab::Art,
+                Some("details") => editor::Tab::Details,
+                _ => editor::Tab::Card,
+            },
             filter: String::new(),
             progress_filter: "All cards".into(),
             type_filter: "All types".into(),
@@ -228,6 +245,12 @@ impl App {
             tools: Default::default(),
             pending_printed: vec![],
             presets: crate::tools::load_presets(),
+            viewer: None,
+            palette: None,
+            style_clip: None,
+            recent_cards: vec![],
+            list_sort: None,
+            drag_row: None,
             help_open: false,
             help_topic: 0,
             auto_update: prefs()["update_check"].as_bool().unwrap_or(true),
@@ -352,7 +375,51 @@ impl App {
     pub fn toast(&mut self, t: impl Into<String>) {
         let t = t.into();
         self.status = t.clone();
-        self.toast = Some(Toast { text: t, until: Instant::now() + Duration::from_secs(4) });
+        self.toast = Some(Toast { text: t, until: Instant::now() + Duration::from_secs(4), undo: false });
+    }
+
+    /// A message with an Undo button, after changes that are easy to regret.
+    pub fn toast_undo(&mut self, t: impl Into<String>) {
+        let t = t.into();
+        self.status = t.clone();
+        self.toast = Some(Toast { text: t, until: Instant::now() + Duration::from_secs(7), undo: true });
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = self.project.cards.iter().filter(|c| self.in_view(c)).map(|c| c.id.clone()).collect();
+        if self.current.is_none() {
+            self.current = self.selected.first().cloned();
+        }
+        let n = self.selected.len();
+        self.toast(format!("{n} card(s) selected."));
+    }
+
+    pub fn copy_style(&mut self) {
+        if let Some(i) = self.current_idx() {
+            self.style_clip = Some(crate::tools::preset_from(&self.project.cards[i]));
+            self.toast("Style copied. Select cards and use Paste style (Ctrl+Shift+V).");
+        }
+    }
+
+    pub fn paste_style(&mut self) {
+        let Some(p) = self.style_clip.clone() else {
+            self.toast("Copy a card's style first (Ctrl+Shift+C).");
+            return;
+        };
+        let ids = if self.selected.is_empty() { self.current.clone().into_iter().collect() } else { self.selected.clone() };
+        for c in self.project.cards.iter_mut().filter(|c| ids.contains(&c.id)) {
+            crate::tools::apply_preset(c, &p);
+        }
+        self.changed();
+        self.toast_undo(format!("Style pasted on {} card(s).", ids.len()));
+    }
+
+    pub fn add_copies(&mut self, d: i64) {
+        let ids = self.selected.clone();
+        for c in self.project.cards.iter_mut().filter(|c| ids.contains(&c.id) && !c.back_only) {
+            c.copies = (c.copies + d).clamp(0, 99);
+        }
+        self.changed();
     }
 
     pub fn message(&mut self, title: &str, body: impl Into<String>) {
@@ -368,6 +435,9 @@ impl App {
     }
 
     pub fn select(&mut self, id: &str) {
+        self.recent_cards.retain(|x| x != id);
+        self.recent_cards.insert(0, id.to_string());
+        self.recent_cards.truncate(12);
         self.current = Some(id.to_string());
         self.selected = vec![id.to_string()];
         self.anchor = self.idx(id);
@@ -606,6 +676,7 @@ impl App {
     }
 
     fn save_to(&mut self, p: &Path) -> bool {
+        crate::qol::backup_before_save(p);
         match self.project.save(p) {
             Ok(()) => {
                 let _ = std::fs::remove_file(self.autosave_path(None));
@@ -704,6 +775,7 @@ impl App {
             self.select(&id);
         }
         self.changed();
+        self.toast_undo(format!("Deleted {} card(s).", sel.len()));
     }
 
     pub fn move_card(&mut self, d: i32) {
@@ -851,6 +923,13 @@ impl App {
                 Ok((m, p)) => {
                     let printed = std::mem::take(&mut self.pending_printed);
                     if !printed.is_empty() {
+                        let copies: i64 = self.project.cards.iter().filter(|c| printed.iter().any(|(id, _)| *id == c.id)).map(|c| c.copies.max(0)).sum();
+                        let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.project.settings.print_log.push(format!("{} — {copies} cards — {file}", crate::qol::now_label()));
+                        let n = self.project.settings.print_log.len();
+                        if n > 30 {
+                            self.project.settings.print_log.drain(..n - 30);
+                        }
                         for c in self.project.cards.iter_mut() {
                             if let Some((_, f)) = printed.iter().find(|(id, _)| *id == c.id) {
                                 c.printed = f.clone();
@@ -970,6 +1049,52 @@ impl App {
         if hit(sc(cmd, Key::M)) {
             self.toggle_done();
         }
+        if hit(sc(cmd, Key::K)) {
+            crate::qol::open_palette(self);
+        }
+        if hit(sc(cs, Key::C)) {
+            self.copy_style();
+        }
+        if hit(sc(cs, Key::V)) {
+            self.paste_style();
+        }
+        if self.viewer.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F11)) {
+            crate::qol::open_viewer(self);
+        }
+        // list-only keys (not while typing or in a window)
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let busy = self.confirm.is_some() || self.dialogs.any_open() || self.tools.any_open() || self.palette.is_some() || self.viewer.is_some();
+        if !typing && !busy {
+            if hit(sc(cmd, Key::A)) {
+                self.select_all();
+            }
+            let (copy, paste, plus, minus) = ctx.input(|i| {
+                let mut copy = false;
+                let mut paste = None;
+                for e in &i.events {
+                    match e {
+                        egui::Event::Copy => copy = true,
+                        egui::Event::Paste(t) => paste = Some(t.clone()),
+                        _ => {}
+                    }
+                }
+                let plus = !i.modifiers.command && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals));
+                let minus = !i.modifiers.command && i.key_pressed(Key::Minus);
+                (copy, paste, plus, minus)
+            });
+            if copy {
+                crate::qol::copy_cards(self, ctx);
+            }
+            if let Some(t) = paste {
+                crate::qol::paste_cards(self, &t);
+            }
+            if plus {
+                self.add_copies(1);
+            }
+            if minus {
+                self.add_copies(-1);
+            }
+        }
     }
 
     // ---- panels -----------------------------------------------------------------------------------------
@@ -1004,6 +1129,21 @@ impl App {
                 if ui.add(egui::Button::new("Save as…").shortcut_text("Ctrl+Shift+S")).clicked() {
                     ui.close();
                     self.save_as();
+                }
+                ui.separator();
+                if ui.button("Find missing art…").on_hover_text("Pictures moved or renamed folders? Point at where they are now").clicked() {
+                    ui.close();
+                    crate::qol::relink_dialog(self);
+                }
+                if ui.button("Clean up unused art…").clicked() {
+                    ui.close();
+                    crate::qol::clean_unused_dialog(self);
+                }
+                if ui.add_enabled(self.project.path.is_some(), egui::Button::new("Open the backups folder")).on_hover_text("The last 5 versions of the project, kept each time you save").clicked() {
+                    ui.close();
+                    if let Some(p) = &self.project.path {
+                        crate::updater::open_folder(&crate::qol::backup_dir(p));
+                    }
                 }
                 ui.separator();
                 if ui.button("Pack project into a .zip…").on_hover_text("The project and all its pictures in one file, to share or move to another computer").clicked() {
@@ -1060,6 +1200,29 @@ impl App {
                 if ui.add(egui::Button::new("Redo").shortcut_text("Ctrl+Y")).clicked() {
                     ui.close();
                     self.redo();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Select all cards").shortcut_text("Ctrl+A")).clicked() {
+                    ui.close();
+                    self.select_all();
+                }
+                if ui.add(egui::Button::new("Copy cards").shortcut_text("Ctrl+C")).on_hover_text("Paste them in this or another project with Ctrl+V").clicked() {
+                    ui.close();
+                    crate::qol::copy_cards(self, ui.ctx());
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Copy style").shortcut_text("Ctrl+Shift+C")).on_hover_text("The card's look, options, colors and text sizes").clicked() {
+                    ui.close();
+                    self.copy_style();
+                }
+                if ui.add_enabled(self.style_clip.is_some(), egui::Button::new("Paste style").shortcut_text("Ctrl+Shift+V")).clicked() {
+                    ui.close();
+                    self.paste_style();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Command palette…").shortcut_text("Ctrl+K")).clicked() {
+                    ui.close();
+                    crate::qol::open_palette(self);
                 }
             });
             ui.menu_button("Card", |ui| {
@@ -1138,6 +1301,21 @@ impl App {
                     ui.close();
                     self.tools.stats = true;
                 }
+                if ui.add(egui::Button::new("⛶ Big preview").shortcut_text("F11")).on_hover_text("Large view with a magnifier, compare mode and real-size view").clicked() {
+                    ui.close();
+                    crate::qol::open_viewer(self);
+                }
+                ui.menu_button("Interface size", |ui| {
+                    let cur = ui.ctx().zoom_factor();
+                    for z in [0.85f32, 1.0, 1.1, 1.25, 1.5] {
+                        if ui.radio(((cur - z).abs() < 0.01), format!("{:.0} %", z * 100.0)).clicked() {
+                            ui.ctx().set_zoom_factor(z);
+                            save_pref("zoom", serde_json::json!(z));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
                 if ui.checkbox(&mut self.dark, "Dark mode").changed() {
                     apply_theme(ui.ctx(), self.dark);
                     save_pref("theme", serde_json::json!(if self.dark { "dark" } else { "light" }));
@@ -1376,7 +1554,7 @@ impl App {
         // search box takes what's left; the two filters have a fixed width (long choices are
         // cut short instead of widening the panel)
         ui.horizontal(|ui| {
-            let combos = 108.0 + 118.0 + 2.0 * ui.spacing().item_spacing.x + 24.0;
+            let combos = 108.0 + 118.0 + 30.0 + 3.0 * ui.spacing().item_spacing.x + 24.0;
             ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width((ui.available_width() - combos).max(60.0)).hint_text("🔍 Search cards"));
             egui::ComboBox::from_id_salt("tfilter").width(108.0).truncate().selected_text(self.type_filter.clone()).show_ui(ui, |ui| {
                 for f in util::TYPE_FILTERS {
@@ -1389,6 +1567,24 @@ impl App {
                     ui.selectable_value(&mut self.progress_filter, f.to_string(), f);
                 }
             });
+            let recent: Vec<(String, String)> = self.recent_cards.iter().skip(1).filter_map(|id| self.project.cards.iter().find(|c| &c.id == id).map(|c| (id.clone(), c.name.clone()))).collect();
+            ui.menu_button("🕘", |ui| {
+                ui.label(RichText::new("Recently opened").weak().small());
+                if recent.is_empty() {
+                    ui.label(RichText::new("Nothing yet").weak());
+                }
+                for (id, n) in &recent {
+                    if ui.button(n).clicked() {
+                        if !self.project.cards.iter().any(|c| &c.id == id && self.in_view(c)) {
+                            self.deck = None;
+                        }
+                        self.select(id);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Recently opened cards");
         });
         ui.add_space(4.0);
         let flt = self.filter.trim().to_lowercase();
@@ -1420,6 +1616,21 @@ impl App {
             }
             rows.push((i, util::status_text(c, iss)));
         }
+        if let Some((col, asc)) = self.list_sort {
+            let key = |c: &Card| -> String {
+                match col {
+                    0 => c.name.to_lowercase(),
+                    1 => c.original_name.to_lowercase(),
+                    2 => c.type_line.to_lowercase(),
+                    3 => format!("{:06}", sheets.get(&c.id).map(|s| s.0).unwrap_or(999_999)),
+                    _ => format!("{:06}", c.copies.max(0)),
+                }
+            };
+            rows.sort_by(|a, b| {
+                let o = key(&cards[a.0]).cmp(&key(&cards[b.0]));
+                if asc { o } else { o.reverse() }
+            });
+        }
         let ok = if self.dark { Color32::from_rgb(110, 220, 140) } else { Color32::from_rgb(21, 128, 61) };
         let warn = if self.dark { Color32::from_rgb(251, 191, 36) } else { Color32::from_rgb(180, 83, 9) };
         let muted = ui.visuals().weak_text_color();
@@ -1446,13 +1657,15 @@ impl App {
             return;
         }
         let mut clicked: Option<(usize, Modifiers)> = None;
+        let mut drag_start: Option<String> = None;
+        let mut row_rects: Vec<(String, egui::Rect)> = vec![];
         let scroll_to = self.editor.scroll_to.take();
         use egui_extras::{Column, TableBuilder};
         let mut tb = TableBuilder::new(ui)
             .auto_shrink([false, false])
             .striped(true)
             .resizable(false)
-            .sense(Sense::click())
+            .sense(Sense::click_and_drag())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(22.0))
             .column(Column::remainder().at_least(60.0).clip(true))
@@ -1466,23 +1679,27 @@ impl App {
             }
         }
         let mut menu_action: Option<(usize, &'static str)> = None;
+        let mut sort_click: Option<u8> = None;
+        let cur_sort = self.list_sort;
+        let head = |ui: &mut egui::Ui, k: u8, label: &str, tip: &str, sort_click: &mut Option<u8>| {
+            let arrow = match cur_sort {
+                Some((c, true)) if c == k => " ⏶",
+                Some((c, false)) if c == k => " ⏷",
+                _ => "",
+            };
+            let r = ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).strong()).sense(Sense::click()).selectable(false));
+            let r = if tip.is_empty() { r.on_hover_text("Click to sort the list (click again to reverse, a third time for your own order)") } else { r.on_hover_text(tip) };
+            if r.clicked() {
+                *sort_click = Some(k);
+            }
+        };
         tb.header(22.0, |mut h| {
             h.col(|_| {});
-            h.col(|ui| {
-                ui.strong("Proxy name");
-            });
-            h.col(|ui| {
-                ui.strong("Real card");
-            });
-            h.col(|ui| {
-                ui.strong("Type");
-            });
-            h.col(|ui| {
-                ui.strong("Sheet").on_hover_text("Which printed sheet the card lands on");
-            });
-            h.col(|ui| {
-                ui.strong("×").on_hover_text("Copies to print (drag or type)");
-            });
+            h.col(|ui| head(ui, 0, "Proxy name", "", &mut sort_click));
+            h.col(|ui| head(ui, 1, "Real card", "", &mut sort_click));
+            h.col(|ui| head(ui, 2, "Type", "", &mut sort_click));
+            h.col(|ui| head(ui, 3, "Sheet", "Which printed sheet the card lands on (click to sort)", &mut sort_click));
+            h.col(|ui| head(ui, 4, "×", "Copies to print: drag or type, or + / − on the selected cards (click to sort)", &mut sort_click));
         })
         .body(|body| {
             body.rows(26.0, rows.len(), |mut row| {
@@ -1552,6 +1769,13 @@ impl App {
                 if resp.clicked() {
                     clicked = Some((*i, ui_mods(&resp)));
                 }
+                // drag a row to move the card (in your own order only)
+                if resp.drag_started() && cur_sort.is_none() {
+                    drag_start = Some(c.id.clone());
+                }
+                if self.drag_row.is_some() {
+                    row_rects.push((c.id.clone(), resp.rect));
+                }
                 if resp.secondary_clicked() && !self.selected.contains(&c.id) {
                     clicked = Some((*i, Modifiers::NONE));
                 }
@@ -1606,6 +1830,42 @@ impl App {
                 self.anchor = Some(i);
             }
             self.drag_crop = None;
+        }
+        if let Some(k) = sort_click {
+            self.list_sort = match self.list_sort {
+                Some((c, true)) if c == k => Some((k, false)),
+                Some((c, false)) if c == k => None,
+                _ => Some((k, true)),
+            };
+        }
+        if let Some(id) = drag_start {
+            self.drag_row = Some(id);
+        }
+        if let Some(dragged) = self.drag_row.clone() {
+            let (pos, released) = ui.ctx().input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
+            // where it would land: before the row under the pointer
+            let target = pos.and_then(|p| row_rects.iter().find(|(_, r)| p.y < r.center().y).map(|(id, r)| (id.clone(), r.top())).or_else(|| row_rects.last().map(|(_, r)| (String::new(), r.bottom()))));
+            if let Some((_, y)) = &target {
+                if let Some((_, first)) = row_rects.first() {
+                    let line = egui::Rect::from_min_max(egui::pos2(first.left(), *y - 1.0), egui::pos2(first.right(), *y + 1.0));
+                    ui.painter().rect_filled(line, 1.0, ui.visuals().hyperlink_color);
+                }
+            }
+            if released {
+                self.drag_row = None;
+                if let Some((before, _)) = target {
+                    if before != dragged {
+                        if let Some(from) = self.idx(&dragged) {
+                            let card = self.project.cards.remove(from);
+                            let to = if before.is_empty() { self.project.cards.len() } else { self.idx(&before).unwrap_or(self.project.cards.len()) };
+                            self.project.cards.insert(to, card);
+                            self.changed();
+                        }
+                    }
+                }
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
         }
         if let Some((i, n)) = copies_edit {
             self.project.cards[i].copies = n;
@@ -1857,6 +2117,10 @@ impl eframe::App for App {
         dialogs::show_all(self, ctx);
         crate::help::show(self, ctx);
         crate::tools::show(self, ctx);
+        crate::qol::unused_ui(self, ctx);
+        crate::qol::toast_ui(self, ctx);
+        crate::qol::viewer_ui(self, ctx);
+        crate::qol::palette_ui(self, ctx);
         if let Some(t) = &self.toast {
             if Instant::now() > t.until {
                 self.toast = None;
