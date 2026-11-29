@@ -7,7 +7,8 @@ then print them on sheets ready to cut.
 
 ## What it does
 
-- Start cards from Scryfall: search a card, or import a whole decklist (tokens included).
+- Start cards from Scryfall: search a card, import a whole decklist (tokens included), or pick any
+  official precon deck (Commander, Jumpstart, Secret Lair…).
 - Your own name on the card, with the real card's name in a small banner if you want it.
 - Drop an image on the window for the art; drag and scroll to place it, or crop precisely.
 - Frame looks: normal, planeswalker (3 and 4 abilities), saga, dungeon, monarch, with options

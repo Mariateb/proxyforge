@@ -8,6 +8,7 @@ mod export;
 mod gfx;
 mod help;
 mod model;
+mod precons;
 mod qol;
 mod render;
 mod scryfall;

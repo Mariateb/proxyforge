@@ -122,6 +122,7 @@ pub struct App {
     pub presets: Vec<(String, serde_json::Value)>,
     pub viewer: Option<crate::qol::Viewer>,
     pub palette: Option<crate::qol::Palette>,
+    pub precon: Option<crate::precons::PreconDlg>,
     pub style_clip: Option<serde_json::Value>,
     /// Cards opened lately, newest first.
     pub recent_cards: Vec<String>,
@@ -247,6 +248,7 @@ impl App {
             presets: crate::tools::load_presets(),
             viewer: None,
             palette: None,
+            precon: None,
             style_clip: None,
             recent_cards: vec![],
             list_sort: None,
@@ -890,6 +892,9 @@ impl App {
                 let n = cards.len();
                 let first = cards.first().map(|c| c.id.clone());
                 for c in cards {
+                    if !c.deck.is_empty() && !self.project.settings.decks.contains(&c.deck) {
+                        self.project.settings.decks.push(c.deck.clone());
+                    }
                     let mut c = self.defaults(c, true);
                     if !c.art_path.is_empty() {
                         c.art_path = self.project.import_art(Path::new(&c.art_path));
@@ -1063,7 +1068,7 @@ impl App {
         }
         // list-only keys (not while typing or in a window)
         let typing = ctx.memory(|m| m.focused().is_some());
-        let busy = self.confirm.is_some() || self.dialogs.any_open() || self.tools.any_open() || self.palette.is_some() || self.viewer.is_some();
+        let busy = self.confirm.is_some() || self.dialogs.any_open() || self.tools.any_open() || self.palette.is_some() || self.viewer.is_some() || self.precon.is_some();
         if !typing && !busy {
             if hit(sc(cmd, Key::A)) {
                 self.select_all();
@@ -1364,6 +1369,10 @@ impl App {
                 if ui.button("Decklist from Scryfall…").clicked() {
                     ui.close();
                     dialogs::open_decklist(self);
+                }
+                if ui.button("Precon deck…").on_hover_text("Any preconstructed deck: Commander decks, theme decks, Jumpstart, Secret Lair…").clicked() {
+                    ui.close();
+                    crate::precons::open(self);
                 }
                 if ui.button("Art from a folder…").clicked() {
                     ui.close();
@@ -2119,6 +2128,7 @@ impl eframe::App for App {
         crate::tools::show(self, ctx);
         crate::qol::unused_ui(self, ctx);
         crate::qol::toast_ui(self, ctx);
+        crate::precons::ui(self, ctx);
         crate::qol::viewer_ui(self, ctx);
         crate::qol::palette_ui(self, ctx);
         if let Some(t) = &self.toast {

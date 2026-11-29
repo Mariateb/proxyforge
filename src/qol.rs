@@ -487,6 +487,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("new", "New card", "Ctrl+N"),
     ("search", "Search Scryfall…", "Ctrl+F"),
     ("decklist", "Import a decklist…", ""),
+    ("precon", "Import a precon deck…", ""),
     ("export", "Export for printing…", "Ctrl+P"),
     ("save", "Save", "Ctrl+S"),
     ("open", "Open project…", "Ctrl+O"),
@@ -520,6 +521,7 @@ pub fn run(app: &mut App, ctx: &egui::Context, id: &str) {
         "new" => app.new_card(),
         "search" => crate::dialogs::open_search(app),
         "decklist" => crate::dialogs::open_decklist(app),
+        "precon" => crate::precons::open(app),
         "export" => crate::dialogs::open_export(app),
         "save" => {
             app.save();

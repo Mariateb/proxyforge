@@ -34,6 +34,13 @@ Decklist from Scryfall
    Section titles like \"Commander:\" or \"Lands\" and lines starting with // are skipped.
    You can also drop a .txt or .dec file on the window.
 
+Precon decks (Import > Precon deck…)
+   Every preconstructed deck: Commander decks, theme decks, intro and planeswalker decks,
+   Challenger decks, Jumpstart, Secret Lair and more. Search by name, set code or year,
+   pick a deck and choose proxies or real pictures. The exact printings of the deck are used,
+   its commander is marked, the tokens that came with it are included, and the cards go in a
+   deck of the project named after the precon (change the name if you like).
+
 Tokens in a decklist
    Under a \"Tokens:\" line, write a token's name, with Scryfall search filters in brackets to pick the right one:
    4 Ogre [c:r pow=3 tou=3]    3 Wall [pow=0 tou=4 o:defender]

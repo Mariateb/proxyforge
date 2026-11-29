@@ -137,6 +137,8 @@ pub struct DeckEntry {
     pub number: String,
     pub proxy: String,
     pub line: usize,
+    /// listed under a "Commander:" line
+    pub commander: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -152,15 +154,17 @@ const HEADERS: [&str; 5] = ["deck", "sideboard", "commander", "maybeboard", "com
 
 fn split_proxy(raw: &str) -> (String, String) {
     let line = raw.trim();
-    match line.split_once('|') {
+    // "1 Sol Ring = Hakkero" or "1 Sol Ring | Hakkero"
+    match line.split_once(" = ").or_else(|| line.split_once('|')) {
         Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
         None => (line.to_string(), String::new()),
     }
 }
 
-/// Walk the list; `f(line, proxy, in_tokens, lineno)` for each content line.
-fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize)) {
+/// Walk the list; `f(line, proxy, in_tokens, lineno, in_commander)` for each content line.
+fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize, bool)) {
     let mut in_tokens = false;
+    let mut in_commander = false;
     for (n, raw) in text.lines().enumerate() {
         let (line, proxy) = split_proxy(raw);
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -169,9 +173,10 @@ fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize)) {
         let head = line.trim_end_matches(':').trim().to_lowercase();
         if line.ends_with(':') || HEADERS.contains(&head.as_str()) || head == "tokens" || head == "token" {
             in_tokens = head == "tokens" || head == "token";
+            in_commander = head == "commander" || head == "commanders";
             continue;
         }
-        f(&line, &proxy, in_tokens, n);
+        f(&line, &proxy, in_tokens, n, in_commander);
     }
 }
 
@@ -197,7 +202,7 @@ fn leading_qty(line: &str) -> (Option<i64>, &str) {
 
 pub fn parse_decklist(text: &str) -> Vec<DeckEntry> {
     let mut out = vec![];
-    walk(text, |line, proxy, in_tokens, n| {
+    walk(text, |line, proxy, in_tokens, n, commander| {
         if in_tokens {
             return;
         }
@@ -223,14 +228,14 @@ pub fn parse_decklist(text: &str) -> Vec<DeckEntry> {
         if name.is_empty() {
             return;
         }
-        out.push(DeckEntry { qty: qty.unwrap_or(1), name, set, number, proxy: proxy.to_string(), line: n });
+        out.push(DeckEntry { qty: qty.unwrap_or(1), name, set, number, proxy: proxy.to_string(), line: n, commander });
     });
     out
 }
 
 pub fn parse_tokens(text: &str) -> Vec<TokenEntry> {
     let mut out = vec![];
-    walk(text, |line, proxy, in_tokens, n| {
+    walk(text, |line, proxy, in_tokens, n, _| {
         if !in_tokens {
             return;
         }
@@ -269,6 +274,24 @@ pub fn find_token(name: &str, filters: &str) -> Result<Option<Value>, String> {
 
 /// Resolve many cards (75 per request). Returns ([(entry index, card)], [missing names]).
 pub fn collection(entries: &[DeckEntry]) -> Result<(Vec<(usize, Value)>, Vec<String>), String> {
+    let (mut found, missing) = collection_pass(entries)?;
+    // a set code or number Scryfall doesn't know (other sites number some printings
+    // differently): try again by name only
+    let retry: Vec<usize> = missing.iter().copied().filter(|&i| !entries[i].set.is_empty()).collect();
+    let mut still: Vec<usize> = missing.iter().copied().filter(|&i| entries[i].set.is_empty()).collect();
+    if !retry.is_empty() {
+        let by_name: Vec<DeckEntry> = retry.iter().map(|&i| DeckEntry { set: String::new(), number: String::new(), ..entries[i].clone() }).collect();
+        let (f2, m2) = collection_pass(&by_name)?;
+        found.extend(f2.into_iter().map(|(k, c)| (retry[k], c)));
+        still.extend(m2.into_iter().map(|k| retry[k]));
+    }
+    found.sort_by_key(|f| f.0);
+    still.sort();
+    Ok((found, still.into_iter().map(|i| entries[i].name.clone()).collect()))
+}
+
+/// One lookup of every entry. Returns ([(entry index, card)], [indexes not found]).
+fn collection_pass(entries: &[DeckEntry]) -> Result<(Vec<(usize, Value)>, Vec<usize>), String> {
     let mut found = vec![];
     let mut missing = vec![];
     for (ci, chunk) in entries.chunks(75).enumerate() {
@@ -297,13 +320,13 @@ pub fn collection(entries: &[DeckEntry]) -> Result<(Vec<(usize, Value)>, Vec<Str
         let nf: Vec<String> = res["not_found"].as_array().cloned().unwrap_or_default().iter().map(|v| v.to_string()).collect();
         for (k, (e, ident)) in chunk.iter().zip(ids.iter()).enumerate() {
             if nf.contains(&ident.to_string()) {
-                missing.push(e.name.clone());
+                missing.push(ci * 75 + k);
                 continue;
             }
             let card = by_name.get(&e.name.to_lowercase()).cloned().or_else(|| data.iter().find(|c| c["set"].as_str() == Some(&e.set) && c["collector_number"].as_str() == Some(&e.number)).cloned());
             match card {
                 Some(c) => found.push((ci * 75 + k, c)),
-                None => missing.push(e.name.clone()),
+                None => missing.push(ci * 75 + k),
             }
         }
     }
