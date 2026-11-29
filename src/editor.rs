@@ -68,6 +68,10 @@ enum Action {
     SetBack(String),
     NewBack,
     Goto(String),
+    SavePreset,
+    ApplyPreset(String),
+    DeletePreset(String),
+    SymbolMaker,
 }
 
 /// What the "Back side" section needs to know about the other cards.
@@ -76,6 +80,10 @@ pub struct BackInfo {
     others: Vec<(String, String)>,
     /// Cards that have this one on their back.
     fronts: Vec<(String, String)>,
+    /// Saved preset names.
+    presets: Vec<String>,
+    /// How many cards a preset would be applied to.
+    targets: usize,
 }
 
 fn card_label(c: &Card) -> String {
@@ -100,16 +108,44 @@ pub const TRANSFORM_ICONS: [(&str, &str); 14] = [
 ];
 
 pub fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    section_with(ui, title, |_| {}, add);
+}
+
+/// A card-style panel with a title and optional controls on the right of the title.
+pub fn section_with(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui)) {
     let v = ui.visuals();
     let fill = if v.dark_mode { Color32::from_gray(36) } else { Color32::WHITE };
     let stroke = egui::Stroke::new(1.0, if v.dark_mode { Color32::from_gray(52) } else { Color32::from_gray(222) });
-    egui::Frame::new().fill(fill).stroke(stroke).corner_radius(10).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+    egui::Frame::new().fill(fill).stroke(stroke).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).strong().size(15.0));
-        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong().size(15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        });
+        ui.add_space(8.0);
         add(ui);
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+}
+
+/// A small caption above a control (keeps rows compact and lined up).
+fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).small().weak());
+        ui.add_space(1.0);
+        add(ui);
+    });
+}
+
+/// An on/off chip.
+fn chip(ui: &mut Ui, on: &mut bool, label: &str, enabled: bool, tip: &str) {
+    let sel = *on && enabled;
+    let text = if sel { RichText::new(format!("✔ {label}")).strong() } else { RichText::new(label) };
+    let r = ui.add_enabled(enabled, egui::Button::new(text).selected(sel).min_size(egui::vec2(0.0, 26.0)).corner_radius(13));
+    let r = if enabled { r.on_hover_text(tip) } else { r.on_disabled_hover_text("Not available with this look") };
+    if r.clicked() {
+        *on = !*on;
+    }
 }
 
 pub fn hint(ui: &mut Ui, t: &str) {
@@ -225,6 +261,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let backs = BackInfo {
         others: app.project.cards.iter().filter(|x| x.id != c.id).map(|x| (x.id.clone(), card_label(x))).collect(),
         fronts: app.project.cards.iter().filter(|x| x.back == c.id && x.id != c.id).map(|x| (x.id.clone(), card_label(x))).collect(),
+        presets: app.presets.iter().map(|(n, _)| n.clone()).collect(),
+        targets: app.selected.len().max(1),
     };
     let st = &mut app.editor;
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("editor", tab as u8)).show(ui, |ui| {
@@ -272,107 +310,158 @@ fn label_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
 
 fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>, backs: &BackInfo) {
     section(ui, "Card", |ui| {
-        grid(ui, "basics", |ui| {
-            ui.label("Proxy name");
+        field(ui, "Proxy name", |ui| {
             line(ui, &mut c.name);
-            ui.end_row();
-            ui.label("Real card name");
+        });
+        ui.add_space(6.0);
+        field(ui, "Real card name", |ui| {
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 120.0).max(120.0);
+                let w = (ui.available_width() - 90.0).max(120.0);
                 short(ui, &mut c.original_name, w);
                 ui.checkbox(&mut c.show_original_name, "print it").on_hover_text("Print the real name in a banner under the title");
             });
-            ui.end_row();
-            ui.label("Mana cost");
-            let r = ui.add(TextEdit::singleline(&mut c.mana_cost).margin(egui::Margin::symmetric(6, 4)).id(Field::Mana.id()).desired_width(ui.available_width()).hint_text("{2}{U}{R}"));
-            track(st, &r, Field::Mana);
-            ui.end_row();
-            ui.label("Type line");
-            line(ui, &mut c.type_line);
-            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.horizontal_top(|ui| {
+            let w = ui.available_width();
+            ui.allocate_ui(egui::vec2(w - 150.0, 50.0), |ui| {
+                field(ui, "Mana cost", |ui| {
+                    let r = ui.add(TextEdit::singleline(&mut c.mana_cost).margin(egui::Margin::symmetric(6, 4)).id(Field::Mana.id()).desired_width(ui.available_width()).hint_text("{2}{U}{R}"));
+                    track(st, &r, Field::Mana);
+                });
+            });
+            ui.add_space(8.0);
             if c.is_planeswalker() {
-                ui.label("Starting loyalty");
-                short(ui, &mut c.loyalty, 50.0);
+                field(ui, "Loyalty", |ui| {
+                    short(ui, &mut c.loyalty, 50.0);
+                });
             } else {
-                ui.label("Power / toughness");
-                ui.horizontal(|ui| {
-                    short(ui, &mut c.power, 44.0);
-                    ui.label("/");
-                    short(ui, &mut c.toughness, 44.0);
+                field(ui, "Power / toughness", |ui| {
+                    ui.horizontal(|ui| {
+                        short(ui, &mut c.power, 40.0);
+                        ui.label("/");
+                        short(ui, &mut c.toughness, 40.0);
+                    });
                 });
             }
-            ui.end_row();
+        });
+        ui.add_space(6.0);
+        field(ui, "Type line", |ui| {
+            line(ui, &mut c.type_line);
         });
     });
-    section(ui, "Frame", |ui| {
-        let sup = render::support(c);
-        grid(ui, "frame", |ui| {
-            ui.label("Look");
-            egui::Grid::new("styles").spacing([2.0, 2.0]).show(ui, |ui| {
-                for (k, (v, t)) in [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")].into_iter().enumerate() {
-                    if ui.add(egui::Button::selectable(c.frame == v, t).min_size(egui::vec2(96.0, 26.0))).clicked() {
-                        c.frame = v.into();
+    let sup = render::support(c);
+    section_with(
+        ui,
+        "Frame",
+        |ui| {
+            ui.menu_button("Presets ⏷", |ui| {
+                if ui.button("💾 Save this card's style as a preset…").clicked() {
+                    actions.push(Action::SavePreset);
+                    ui.close();
+                }
+                if !backs.presets.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new(format!("Apply to {} card(s):", backs.targets)).weak().small());
+                    for n in &backs.presets {
+                        ui.horizontal(|ui| {
+                            if ui.button(n).clicked() {
+                                actions.push(Action::ApplyPreset(n.clone()));
+                                ui.close();
+                            }
+                            if ui.small_button("🗑").on_hover_text("Delete this preset").clicked() {
+                                actions.push(Action::DeletePreset(n.clone()));
+                            }
+                        });
                     }
-                    if k == 2 {
-                        ui.end_row();
+                }
+            })
+            .response
+            .on_hover_text("Save a card's look, options, colors and text sizes, and apply it to other cards");
+        },
+        |ui| {
+            // look: one row of segmented buttons
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let looks = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")];
+                let bw = ((ui.available_width() - 16.0) / looks.len() as f32).max(70.0);
+                for (v, t) in looks {
+                    if ui.add(egui::Button::new(t).selected(c.frame == v).min_size(egui::vec2(bw, 28.0))).clicked() {
+                        c.frame = v.into();
                     }
                 }
             });
-            ui.end_row();
-            ui.label("Color");
-            ui.add_enabled_ui(sup.color, |ui| color_choice(ui, "color", &mut c.color, false)).response.on_disabled_hover_text("The Monarch look has its own gold frame");
-            ui.end_row();
-            ui.label("Second color");
-            ui.add_enabled_ui(sup.color, |ui| {
-                color_choice(ui, "color2", &mut c.color2, true).on_hover_text("For split two-color frames (hybrid cards, dual lands). Leave on (none) for one color.");
-            });
-            ui.end_row();
-            ui.label("Options");
-            let na = "Not available with this look";
-            egui::Grid::new("opts").spacing([16.0, 4.0]).show(ui, |ui| {
-                ui.checkbox(&mut c.token, "Token").on_hover_text("Token frame with a rounded art window and a centered name (on other looks: centered name)");
-                ui.checkbox(&mut c.borderless, "Borderless").on_hover_text("The art fills the whole card");
-                ui.end_row();
-                ui.add_enabled(sup.crown, egui::Checkbox::new(&mut c.legendary, "Legendary crown")).on_disabled_hover_text(na);
-                ui.add_enabled(sup.land, egui::Checkbox::new(&mut c.land, "Land texture")).on_disabled_hover_text(na);
-                ui.end_row();
-                ui.add_enabled(sup.inverted, egui::Checkbox::new(&mut c.inverted, "Back-face colors")).on_hover_text("Darker frame with white text, like the back of transforming cards").on_disabled_hover_text(na);
-                ui.add_enabled(sup.big_symbol, egui::Checkbox::new(&mut c.big_symbol, "Big mana symbol")).on_hover_text("A large mana symbol in the text box, like basic lands").on_disabled_hover_text(na);
-                ui.end_row();
-            });
-            ui.end_row();
-            ui.label("Transform icon");
-            ui.add_enabled_ui(sup.icon, |ui| {
-                let cur = TRANSFORM_ICONS.iter().find(|(k, _)| *k == c.transform_icon).map(|(_, n)| *n).unwrap_or("None");
-                egui::ComboBox::from_id_salt("ticon").width(230.0).selected_text(cur).show_ui(ui, |ui| {
-                    for (k, n) in TRANSFORM_ICONS {
-                        ui.selectable_value(&mut c.transform_icon, k.to_string(), n);
-                    }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(sup.color, |ui| {
+                    field(ui, "Color", |ui| {
+                        color_choice(ui, "color", &mut c.color, false);
+                    });
+                })
+                .response
+                .on_disabled_hover_text("The Monarch look has its own gold frame");
+                ui.add_space(10.0);
+                ui.add_enabled_ui(sup.color, |ui| {
+                    field(ui, "Second color", |ui| {
+                        color_choice(ui, "color2", &mut c.color2, true).on_hover_text("For split two-color frames (hybrid cards, dual lands). Leave on (none) for one color.");
+                    });
                 });
-            })
-            .response
-            .on_disabled_hover_text(na);
-            ui.end_row();
-        });
-    });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(sup.skin, |ui| {
+                    field(ui, "Frame art", |ui| {
+                        let cur = render::SKINS.iter().find(|(k, _)| *k == c.skin).map(|(_, n)| *n).unwrap_or("Standard");
+                        egui::ComboBox::from_id_salt("skin").width(150.0).selected_text(cur).show_ui(ui, |ui| {
+                            for (k, n) in render::SKINS {
+                                ui.selectable_value(&mut c.skin, k.to_string(), n);
+                            }
+                        });
+                    });
+                })
+                .response
+                .on_disabled_hover_text("Showcase frames are for the Normal and Saga looks (not tokens)");
+                ui.add_space(10.0);
+                ui.add_enabled_ui(sup.icon, |ui| {
+                    field(ui, "Transform icon", |ui| {
+                        let cur = TRANSFORM_ICONS.iter().find(|(k, _)| *k == c.transform_icon).map(|(_, n)| *n).unwrap_or("None");
+                        egui::ComboBox::from_id_salt("ticon").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                            for (k, n) in TRANSFORM_ICONS {
+                                ui.selectable_value(&mut c.transform_icon, k.to_string(), n);
+                            }
+                        });
+                    });
+                })
+                .response
+                .on_disabled_hover_text("Not available with this look");
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Options").small().weak());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                chip(ui, &mut c.token, "Token", true, "Token frame with a rounded art window and a centered name (on other looks: centered name)");
+                chip(ui, &mut c.borderless, "Borderless", true, "The art fills the whole card");
+                chip(ui, &mut c.legendary, "Legendary crown", sup.crown, "The legendary crown over the title");
+                chip(ui, &mut c.land, "Land texture", sup.land, "The land version of the frame");
+                chip(ui, &mut c.inverted, "Back-face colors", sup.inverted, "Darker frame with white text, like the back of transforming cards");
+                chip(ui, &mut c.big_symbol, "Big mana symbol", sup.big_symbol, "A large mana symbol in the text box, like basic lands");
+            });
+        },
+    );
     section(ui, "Back side", |ui| {
-        if !backs.fronts.is_empty() {
-            for (fid, label) in &backs.fronts {
-                ui.horizontal(|ui| {
-                    ui.label(format!("↻ This is the back of {label}"));
-                    if ui.small_button("Go to front").clicked() {
-                        actions.push(Action::Goto(fid.clone()));
-                    }
-                });
-            }
-            ui.checkbox(&mut c.back_only, "Only print it as a back").on_hover_text("Untick to also print this card on its own");
-            ui.add_space(4.0);
+        for (fid, label) in &backs.fronts {
+            ui.horizontal(|ui| {
+                ui.label(format!("↻ This is the back of {label}"));
+                if ui.small_button("Go to front").clicked() {
+                    actions.push(Action::Goto(fid.clone()));
+                }
+                ui.checkbox(&mut c.back_only, "only print as a back").on_hover_text("Untick to also print this card on its own");
+            });
         }
         let cur = backs.others.iter().find(|(id, _)| *id == c.back).map(|(_, l)| l.clone());
         ui.horizontal(|ui| {
-            ui.label("On the back");
-            egui::ComboBox::from_id_salt("backof").width(190.0).selected_text(cur.clone().unwrap_or_else(|| "Nothing (common card back)".into())).show_ui(ui, |ui| {
-                if ui.selectable_label(cur.is_none(), "Nothing (common card back)").clicked() {
+            egui::ComboBox::from_id_salt("backof").width((ui.available_width() - 130.0).clamp(160.0, 320.0)).selected_text(cur.clone().unwrap_or_else(|| "Nothing on the back".into())).show_ui(ui, |ui| {
+                if ui.selectable_label(cur.is_none(), "Nothing on the back").clicked() {
                     actions.push(Action::SetBack(String::new()));
                 }
                 for (id, label) in &backs.others {
@@ -385,11 +474,11 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
                 if ui.button("Go to back").clicked() {
                     actions.push(Action::Goto(c.back.clone()));
                 }
-            } else if ui.button("➕ New back").on_hover_text("Make a new card for the back of this one").clicked() {
+            } else if ui.button("➕ New back face").on_hover_text("Make a new card for the back of this one").clicked() {
                 actions.push(Action::NewBack);
             }
         });
-        hint(ui, "For double-faced cards and two-sided tokens. The back face prints on the back page, right behind this card (print double-sided).");
+        hint(ui, "Double-faced cards and two-sided tokens: the back face prints right behind this card (print double-sided).");
     });
     if c.is_planeswalker() {
         section(ui, "Abilities", |ui| {
@@ -502,6 +591,29 @@ fn art_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, exists: bool, i
             ui.end_row();
         });
     });
+    section_with(
+        ui,
+        "Adjust the art",
+        |_| {},
+        |ui| {
+            if ui.small_button("Reset").clicked() {
+                c.art_brightness = 0.0;
+                c.art_contrast = 0.0;
+                c.art_saturation = 0.0;
+            }
+            grid(ui, "adj", |ui| {
+                for (label, v) in [("Brightness", &mut c.art_brightness), ("Contrast", &mut c.art_contrast), ("Saturation", &mut c.art_saturation)] {
+                    ui.label(label);
+                    let mut pct = *v * 100.0;
+                    if ui.add(egui::Slider::new(&mut pct, -100.0..=100.0).step_by(1.0).suffix(" %")).changed() {
+                        *v = pct / 100.0;
+                    }
+                    ui.end_row();
+                }
+            });
+            hint(ui, "Darken busy art so borderless text stays readable, or brighten dark scans. The original image file isn't changed.");
+        },
+    );
     section(ui, "Many cards", |ui| {
         if ui.button("Import a folder of art…").clicked() {
             actions.push(Action::BulkArt);
@@ -548,6 +660,11 @@ fn details_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, default_sym
             ui.label("");
             ui.checkbox(default_symbol, "Generic symbol when there's no image");
             ui.end_row();
+            ui.label("");
+            if ui.button("✏ Make a set symbol…").on_hover_text("Draw a simple set symbol (shape, letters, rarity color)").clicked() {
+                actions.push(Action::SymbolMaker);
+            }
+            ui.end_row();
         });
         hint(ui, "To change these on many cards at once, use Edit many… (Ctrl+E).");
     });
@@ -566,8 +683,57 @@ fn details_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, default_sym
             size_field(ui, &mut c.text_size, 14.0);
             ui.end_row();
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Quick sizes").small().weak());
+            for (label, v) in [("Auto", 0.0f32), ("Small", 0.85), ("Large", 1.15)] {
+                if ui.small_button(label).on_hover_text("Set title, type line and rules text sizes together").clicked() {
+                    if v == 0.0 {
+                        c.name_size = 0.0;
+                        c.type_size = 0.0;
+                        c.text_size = 0.0;
+                    } else {
+                        c.name_size = (16.0 * v * 10.0f32).round() / 10.0;
+                        c.type_size = (13.0 * v * 10.0f32).round() / 10.0;
+                        c.text_size = (14.0 * v * 10.0f32).round() / 10.0;
+                    }
+                }
+            }
+        });
         ui.checkbox(&mut c.auto_italic_reminder, "Italicize reminder text in parentheses");
         ui.checkbox(&mut c.center_text, "Center rules text");
+    });
+    section(ui, "Text colors", |ui| {
+        grid(ui, "tcol", |ui| {
+            for (label, v) in [("Name", &mut c.name_color), ("Rules text", &mut c.text_color)] {
+                ui.label(label);
+                ui.horizontal(|ui| {
+                    let mut on = !v.is_empty();
+                    let cap = if on { "" } else { "automatic" };
+                    if ui.checkbox(&mut on, cap).changed() {
+                        *v = if on { "#1A1A1A".into() } else { String::new() };
+                    }
+                    if let Some(mut rgb) = model::parse_hex(v) {
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            *v = model::to_hex(rgb);
+                        }
+                        let mut hex = v.clone();
+                        if ui.add(TextEdit::singleline(&mut hex).desired_width(62.0).char_limit(7).font(egui::TextStyle::Monospace)).changed() {
+                            let h = if hex.starts_with('#') { hex.clone() } else { format!("#{hex}") };
+                            if model::parse_hex(&h).is_some() {
+                                *v = h.to_uppercase();
+                            }
+                        }
+                        for (n, hx) in [("Black", "#000000"), ("White", "#FFFFFF"), ("Gold", "#F2D777")] {
+                            if ui.small_button(n).clicked() {
+                                *v = hx.into();
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        hint(ui, "Automatic follows the frame (black, or white on dark frames). Presets save these colors too.");
     });
     section(ui, "Notes (not printed)", |ui| {
         ui.add(TextEdit::multiline(&mut c.notes).desired_rows(4).desired_width(ui.available_width()));
@@ -724,6 +890,10 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str, a: Action) {
             app.changed();
             app.select(&bid);
         }
+        Action::SavePreset => app.tools.preset_name = Some(String::new()),
+        Action::ApplyPreset(n) => crate::tools::apply_preset_to_selection(app, &n),
+        Action::DeletePreset(n) => crate::tools::delete_preset(app, &n),
+        Action::SymbolMaker => crate::tools::open_symbol(app),
         Action::Goto(g) => {
             if app.idx(&g).is_some() {
                 app.select(&g);

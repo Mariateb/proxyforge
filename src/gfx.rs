@@ -363,3 +363,34 @@ pub fn tint(src: &Img, rgb: [u8; 3]) -> Img {
     }
     out
 }
+
+/// Brightness, contrast and saturation, each -1..1 (0 = unchanged). For opaque images.
+pub fn adjust(img: &mut Img, brightness: f32, contrast: f32, saturation: f32) {
+    if brightness == 0.0 && contrast == 0.0 && saturation == 0.0 {
+        return;
+    }
+    let b = brightness.clamp(-1.0, 1.0) * 110.0;
+    let c = 1.0 + contrast.clamp(-1.0, 1.0) * if contrast > 0.0 { 1.2 } else { 0.85 };
+    let s = 1.0 + saturation.clamp(-1.0, 1.0);
+    let mut lut = [0u8; 256];
+    for (i, v) in lut.iter_mut().enumerate() {
+        *v = (((i as f32 - 128.0) * c + 128.0) + b).clamp(0.0, 255.0) as u8;
+    }
+    for px in img.data_mut().chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            continue;
+        }
+        let (mut r, mut g, mut bl) = (lut[px[0] as usize] as f32, lut[px[1] as usize] as f32, lut[px[2] as usize] as f32);
+        if s != 1.0 {
+            let l = 0.299 * r + 0.587 * g + 0.114 * bl;
+            r = l + (r - l) * s;
+            g = l + (g - l) * s;
+            bl = l + (bl - l) * s;
+        }
+        let am = a as f32;
+        px[0] = r.clamp(0.0, am) as u8;
+        px[1] = g.clamp(0.0, am) as u8;
+        px[2] = bl.clamp(0.0, am) as u8;
+    }
+}

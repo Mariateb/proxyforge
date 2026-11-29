@@ -659,7 +659,8 @@ fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
 pub struct ExportDlg {
     pdf: bool,
     corners: usize,
-    selected: bool,
+    /// 0 = all cards (shown deck), 1 = selected, 2 = changed since the last print
+    scope: u8,
     st: model::ProjectSettings,
     // live preview of the sheets
     preview: Vec<(TextureHandle, bool)>,
@@ -688,7 +689,7 @@ pub fn open_export_now(app: &mut App) {
     app.dialogs.export = Some(ExportDlg {
         pdf: true,
         corners: 0,
-        selected: false,
+        scope: 0,
         st: app.project.settings.clone(),
         preview: vec![],
         preview_key: String::new(),
@@ -705,22 +706,32 @@ fn store_settings(app: &mut App, st: &model::ProjectSettings) {
     }
 }
 
-fn export_cards(app: &App, selected: bool) -> Vec<Card> {
-    if selected {
+fn export_cards(app: &App, scope: u8) -> Vec<Card> {
+    if scope == 2 {
+        let mut v: Vec<Card> = app.view_cards().into_iter().filter(|c| !c.back_only && c.changed_since_print()).collect();
+        let backs: Vec<Card> = v.iter().filter_map(|c| export::back_face(&app.project, c).cloned()).filter(|b| !v.iter().any(|x| x.id == b.id)).collect();
+        v.extend(backs);
+        return v;
+    }
+    if scope == 1 {
         // a selected front brings its back face along
         let mut v = app.selected_cards();
         let backs: Vec<Card> = v.iter().filter_map(|c| export::back_face(&app.project, c).cloned()).filter(|b| !v.iter().any(|x| x.id == b.id)).collect();
         v.extend(backs);
         v
     } else {
-        app.project.cards.clone()
+        app.view_cards()
     }
 }
 
 fn run_export(app: &mut App, d: &ExportDlg) -> bool {
-    let cards = export_cards(app, d.selected);
+    let cards = export_cards(app, d.scope);
     if cards.is_empty() {
         return false;
+    }
+    // remember what gets printed, so "changed since the last print" works next time
+    if d.pdf {
+        app.pending_printed = cards.iter().filter(|c| !c.back_only).map(|c| (c.id.clone(), c.print_fingerprint())).collect();
     }
     let project = app.project.clone();
     let start_dir = project.folder().unwrap_or_default();
@@ -792,17 +803,25 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn export_preview_key(app: &App, d: &ExportDlg) -> String {
-    format!("{}|{}|{}|{}", serde_json::to_string(&d.st).unwrap_or_default(), d.selected, d.pdf, app.project.cards.len())
+    format!("{}|{}|{}|{}", serde_json::to_string(&d.st).unwrap_or_default(), d.scope, d.pdf, app.project.cards.len())
 }
 
 fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
     let mut open = true;
     let mut close = false;
-    let fronts: i64 = app.project.cards.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
-    let with_faces = app.project.cards.iter().filter(|c| !c.back_only && export::back_face(&app.project, c).is_some()).count();
+    let view = app.view_cards();
+    let fronts: i64 = view.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
+    let with_faces = view.iter().filter(|c| !c.back_only && export::back_face(&app.project, c).is_some()).count();
+    let n_changed: i64 = view.iter().filter(|c| !c.back_only && c.changed_since_print()).map(|c| c.copies.max(0)).sum();
+    let all_label = match &app.deck {
+        Some(d) => format!("{d} ({fronts})"),
+        None => format!("All cards ({fronts})"),
+    };
     let n_sel = app.selected.len();
     if n_sel == 0 {
-        d.selected = false;
+        if d.scope == 1 {
+            d.scope = 0;
+        }
     }
     // live preview: re-render the sheets when a setting changes
     if d.pdf {
@@ -820,7 +839,7 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
         if d.preview_job.is_none() && d.preview_key != key {
             let mut project = app.project.clone();
             project.settings = d.st.clone();
-            let cards = export_cards(app, d.selected);
+            let cards = export_cards(app, d.scope);
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let _ = tx.send(export::preview_pages(&project, &cards, 2.4, 4));
@@ -830,16 +849,18 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
         }
     }
     let mut test_page = false;
+    let mut duplex_test = false;
     let mut enlarge = false;
     window(ctx, "Export for printing").open(&mut open).resizable(false).fixed_size([940.0, 600.0]).show(ctx, |ui| {
         // ---- top bar: format and which cards
         ui.horizontal(|ui| {
             segmented(ui, &mut d.pdf, "📄  PDF sheets to print", "🖼  One PNG per card");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.radio_value(&mut d.scope, 2, format!("Changed since last print ({n_changed})")).on_hover_text("Cards that are new or were edited since you last saved a PDF");
                 ui.add_enabled_ui(n_sel > 0, |ui| {
-                    ui.radio_value(&mut d.selected, true, format!("Selected ({n_sel})"));
+                    ui.radio_value(&mut d.scope, 1, format!("Selected ({n_sel})"));
                 });
-                ui.radio_value(&mut d.selected, false, format!("All cards ({fronts})"));
+                ui.radio_value(&mut d.scope, 0, all_label.clone());
                 ui.label(RichText::new("Print").weak());
             });
         });
@@ -940,6 +961,9 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
                                 });
                             });
                             hint(ui, "Print double-sided and flip on the LONG edge: each back page is mirrored so backs land behind their cards.");
+                            if ui.button("🖨 Duplex test sheet…").on_hover_text("Two numbered pages to check that your printer lines up both sides").clicked() {
+                                duplex_test = true;
+                            }
                         });
                         let calibrated = export::is_calibrated(st);
                         egui::CollapsingHeader::new(RichText::new(if calibrated { "Printer calibration (on)" } else { "Printer calibration" }).strong()).id_salt("cal").show(ui, |ui| {
@@ -1023,7 +1047,7 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
         ui.horizontal(|ui| {
             let info = if d.pdf {
                 let g = export::Grid::new(&d.st);
-                let cards: i64 = if d.selected { app.selected_cards().iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum() } else { fronts };
+                let cards: i64 = export_cards(app, d.scope).iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
                 let sheets = (cards as usize).div_ceil(g.per_page().max(1));
                 format!("{cards} cards on {sheets} sheet(s), {} per sheet · ~{:.0} dpi · print at 100 % / actual size", g.per_page(), export::dpi_for_scale(d.st.export_scale as f32))
             } else {
@@ -1056,10 +1080,20 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
             }
         }
     }
+    if duplex_test {
+        let st = d.st.clone();
+        store_settings(app, &st);
+        if let Some(out) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("duplex test.pdf").save_file() {
+            match export::export_duplex_test(&app.project, &out) {
+                Ok(()) => open_path(&out),
+                Err(e) => app.message("Duplex test", e),
+            }
+        }
+    }
     if enlarge && !d.preview.is_empty() {
         let st = d.st.clone();
         store_settings(app, &st);
-        preview_pages(app, d.selected);
+        preview_pages(app, d.scope);
     }
     open && !close
 }
@@ -1144,8 +1178,8 @@ pub struct PagesDlg {
     total: usize,
 }
 
-fn preview_pages(app: &mut App, selected: bool) {
-    let cards = export_cards(app, selected);
+fn preview_pages(app: &mut App, scope: u8) {
+    let cards = export_cards(app, scope);
     if cards.is_empty() {
         return;
     }

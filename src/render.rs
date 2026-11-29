@@ -233,6 +233,8 @@ pub fn frame_key(color: &str, land: bool) -> String {
 /// Which options make sense for a card's frame look (the editor greys out the rest).
 #[derive(Clone, Copy, Debug)]
 pub struct Support {
+    /// Showcase frame art can replace the standard frame.
+    pub skin: bool,
     pub color: bool,
     pub crown: bool,
     pub land: bool,
@@ -244,17 +246,28 @@ pub struct Support {
 pub fn support(card: &Card) -> Support {
     let tok = card.token;
     match card.frame.as_str() {
-        "planeswalker" => Support { color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: true },
-        "saga" => Support { color: true, crown: true, land: true, big_symbol: false, inverted: true, icon: true },
-        "dungeon" => Support { color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
-        "designation" => Support { color: false, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
-        _ => Support { color: true, crown: true, land: !tok, big_symbol: !tok || token_has_text(card), inverted: !tok, icon: true },
+        "planeswalker" => Support { skin: false, color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: true },
+        "saga" => Support { skin: true, color: true, crown: true, land: true, big_symbol: false, inverted: true, icon: true },
+        "dungeon" => Support { skin: false, color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
+        "designation" => Support { skin: false, color: false, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
+        _ => Support { skin: !tok, color: true, crown: true, land: !tok, big_symbol: !tok || token_has_text(card), inverted: !tok, icon: true },
     }
 }
 
-/// Folder of the normal frames: the darker back-face set when asked for.
-fn normal_folder(cx: &Ctx) -> &'static str {
-    if cx.card.inverted { "inverted" } else { "frames" }
+/// Showcase frame sets: (id, name shown in the editor).
+pub const SKINS: [(&str, &str); 5] = [("", "Standard"), ("praetor", "Praetor showcase"), ("snow", "Snow"), ("classic", "Classic shifted"), ("paradox", "Paradox")];
+
+fn skin_white_text(_skin: &str) -> bool {
+    false
+}
+
+/// Folder of the normal frames: a showcase set, the darker back-face set, or the standard one.
+fn normal_folder(cx: &Ctx) -> String {
+    let sk = cx.card.skin.trim();
+    if !sk.is_empty() && SKINS.iter().any(|(k, _)| *k == sk) && support(cx.card).skin {
+        return format!("skins/{sk}");
+    }
+    if cx.card.inverted { "inverted".into() } else { "frames".into() }
 }
 
 pub fn token_has_text(card: &Card) -> bool {
@@ -307,8 +320,12 @@ struct Ctx<'a> {
     h: u32,
     opts: &'a Opts,
     ratio: f32,
-    /// Color of the name, type line and rules text (white on dark back-face frames).
+    /// Color of the type line (and default for the rest): white on dark frames.
     ink: [u8; 4],
+    /// Name color (None = the look's own color).
+    name_ink: Option<[u8; 4]>,
+    /// Rules text color.
+    text_ink: [u8; 4],
 }
 
 fn r(v: f32) -> i32 {
@@ -379,9 +396,12 @@ fn blend_cached(key: String, a: &Img, b: &Img) -> Arc<Img> {
 fn frame_layers(cx: &Ctx, folder: &str, suffix: &str, land_ok: bool) -> Arc<Img> {
     let card = cx.card;
     let land = card.land && land_ok;
-    let a = color_asset(folder, suffix, &card.color, land, cx.w, cx.h).or_else(|| color_asset(folder, suffix, "C", land, cx.w, cx.h)).unwrap_or_else(|| assets::scaled(&format!("{folder}/c{suffix}"), cx.w, cx.h));
+    let a = color_asset(folder, suffix, &card.color, land, cx.w, cx.h)
+        .or_else(|| color_asset(folder, suffix, &card.color, false, cx.w, cx.h))
+        .or_else(|| color_asset(folder, suffix, "C", land, cx.w, cx.h))
+        .unwrap_or_else(|| assets::scaled(&format!("{folder}/c{suffix}"), cx.w, cx.h));
     if !card.color2.is_empty() && card.color2 != card.color {
-        if let Some(b) = color_asset(folder, suffix, &card.color2, land, cx.w, cx.h) {
+        if let Some(b) = color_asset(folder, suffix, &card.color2, land, cx.w, cx.h).or_else(|| color_asset(folder, suffix, &card.color2, false, cx.w, cx.h)) {
             return blend_cached(format!("{folder}/{suffix}|{}|{}|{land}|{}x{}", card.color, card.color2, cx.w, cx.h), &a, &b);
         }
     }
@@ -417,6 +437,8 @@ fn art(cx: &Ctx, img: &mut Img, b: BoxF, mask: Option<&Gray>) {
             gfx::resize_region(&src, (c.x * sw) as f64, (c.y * sh) as f64, (c.w * sw) as f64, (c.h * sh) as f64, bw, bh)
         }
     };
+    let c = cx.card;
+    gfx::adjust(&mut a, c.art_brightness, c.art_contrast, c.art_saturation);
     if let Some(m) = mask {
         let mm = if m.w == bw && m.h == bh { m.clone() } else { gfx::resize_gray(m, bw, bh) };
         gfx::apply_mask(&mut a, &mm);
@@ -457,13 +479,14 @@ fn title(cx: &Ctx, img: &mut Img, b: BoxF, cost_w: f32, cost_right: f32) {
         // token touch on other looks: the name centered in the title bar
         let tw = text::width(FontKind::Name, size, &name);
         let x = (l * s + (width - tw) / 2.0).max(l * s);
-        text::draw(img, FontKind::Name, size, x, base, &name, cx.ink);
+        text::draw(img, FontKind::Name, size, x, base, &name, cx.name_ink.unwrap_or(cx.ink));
         return;
     }
-    text::draw(img, FontKind::Name, size, l * s, base, &name, cx.ink);
+    text::draw(img, FontKind::Name, size, l * s, base, &name, cx.name_ink.unwrap_or(cx.ink));
 }
 
-/// Transform icon in a colored circle at the left end of the title bar.
+/// Transform symbol at the left end of the title bar, built like the printed ones: the
+/// colored node behind, then a disc, a white rim and the icon (Magic Set Editor's layers).
 /// `dy` moves it for title bars higher or lower than the normal frame's. Returns the room it takes.
 fn transform_node(cx: &Ctx, img: &mut Img, dy: f32) -> f32 {
     let icon = cx.card.transform_icon.trim();
@@ -471,30 +494,37 @@ fn transform_node(cx: &Ctx, img: &mut Img, dy: f32) -> f32 {
         return 0.0;
     }
     let s = cx.s;
+    let oy = r(dy * s);
+    // the colored node that joins the symbol to the title bar
     let modal = icon.starts_with("modal");
     let folder = if modal { "dfc/nodes/modal" } else { "dfc/nodes" };
     let px = (80.0 * s).round() as u32;
     let node = color_asset(folder, ".png", &cx.card.color, false, px, px).unwrap_or_else(|| assets::scaled(&format!("{folder}/c.png"), px, px));
-    let oy = r(dy * s);
     if !modal {
-        let sh = assets::scaled("dfc/nodes/shadow.png", px, px);
-        gfx::over(img, &sh, 0, oy);
+        gfx::over(img, &assets::scaled("dfc/nodes/shadow.png", px, px), 0, oy);
     }
     gfx::over(img, &node, 0, oy);
-    // icon: dark on light circles, white on dark ones
+    // the symbol: 43 x 43 at (13, 19) on the normal frame
+    let sz = (43.0 * s).round().max(4.0) as u32;
+    let (x0, y0) = (r(13.0 * s), r((19.0 + dy) * s));
+    let kind = if icon == "modal_front" { "modal_front" } else if icon == "modal_back" { "modal_back" } else { "normal" };
+    let disc = if kind == "normal" {
+        Some(assets::scaled("dfc/sym/bg_black.png", sz, sz))
+    } else {
+        color_asset(&format!("dfc/sym/{kind}"), ".png", &cx.card.color, false, sz, sz)
+    };
+    if let Some(d) = disc {
+        gfx::over(img, &d, x0, y0);
+    }
+    let rim = assets::scaled(&format!("dfc/sym/rim_{kind}.png"), sz, sz);
+    gfx::over(img, &gfx::color_layer(&gfx::alpha(&rim), [238, 238, 236], 1.0), x0, y0);
     let path = format!("dfc/icons/{icon}.png");
     if assets::exists(&path) {
-        let (ccx, ccy) = (35.5, 39.5 + dy);
-        let px_c = node.data();
-        let i = ((((ccy - dy) * s) as u32 * node.width() + (ccx * s) as u32) * 4) as usize;
-        let lum = 0.3 * px_c[i] as f32 + 0.59 * px_c[i + 1] as f32 + 0.11 * px_c[i + 2] as f32;
-        let ink = if lum > 140.0 { [20, 20, 20] } else { [250, 250, 250] };
-        let sz = (24.0 * s).round().max(4.0) as u32;
+        let ink = if icon == "modal_front" { [30, 30, 30] } else { [245, 245, 243] };
         let ic = assets::scaled(&path, sz, sz);
-        let col = gfx::color_layer(&gfx::alpha(&ic), ink, 1.0);
-        gfx::over(img, &col, r(ccx * s - sz as f32 / 2.0), r(ccy * s - sz as f32 / 2.0));
+        gfx::over(img, &gfx::color_layer(&gfx::alpha(&ic), ink, 1.0), x0, y0);
     }
-    25.0
+    if modal { 28.0 } else { 25.0 }
 }
 
 fn nz(v: f32, d: f32) -> f32 {
@@ -678,7 +708,7 @@ fn text_box(cx: &mut Ctx, img: &mut Img, b: BoxF) {
     let start = nz(cx.card.text_size, 14.0) * PT_TO_PX * s;
     let (size, lines) = text::fit(&runs, w * s, (h - 4.0) * s, start, 6.0 * s);
     cx.ratio = cx.ratio.min(size / start);
-    text::draw_lines_ink(img, &lines, l * s, t * s, w * s, h * s, size, cx.card.center_text, cx.ink);
+    text::draw_lines_ink(img, &lines, l * s, t * s, w * s, h * s, size, cx.card.center_text, cx.text_ink);
 }
 
 fn big_symbol_box(cx: &mut Ctx, img: &mut Img, b: BoxF) {
@@ -803,7 +833,7 @@ fn original_name(cx: &Ctx, img: &mut Img, y: f32, left: f32, width: f32, texture
 
 // ---- normal / borderless ----------------------------------------------------------
 fn render_normal(cx: &mut Ctx, img: &mut Img) {
-    let frame = frame_layers(cx, normal_folder(cx), "card.jpg", true);
+    let frame = frame_layers(cx, &normal_folder(cx), "card.jpg", true);
     gfx::over(img, &frame, 0, 0);
     art(cx, img, N_ART, None);
     normal_overlay(cx, img, &frame, true);
@@ -857,7 +887,7 @@ fn shadow_and_fade(mask: &Gray, s: f32, strength: f32) -> Img {
 
 fn render_borderless(cx: &mut Ctx, img: &mut Img) {
     art(cx, img, FULL_ART, None);
-    let frame = frame_layers(cx, normal_folder(cx), "card.jpg", true);
+    let frame = frame_layers(cx, &normal_folder(cx), "card.jpg", true);
     let (w, h, s) = (cx.w, cx.h, cx.s);
     let mask = assets::gray_scaled("borderless/borderless_mask.png", w, h);
     let shadow = cached_layer(format!("blshadow{w}x{h}"), || shadow_and_fade(&mask, s, 0.7));
@@ -936,7 +966,7 @@ fn render_token(cx: &mut Ctx, img: &mut Img) {
     let name = text::smart_quotes(&cx.card.name);
     let size = text::fit_single_line(&name, FontKind::SmallCaps, w * s, nz(cx.card.name_size, 19.0) * PT_TO_PX * s, 4.0);
     let base = (t + h / 2.0) * s + 0.355 * size;
-    text::draw_anchored(img, FontKind::SmallCaps, size, (l + w / 2.0) * s, base, &name, [255, 239, 128, 255], 'm', 's');
+    text::draw_anchored(img, FontKind::SmallCaps, size, (l + w / 2.0) * s, base, &name, cx.name_ink.unwrap_or([255, 239, 128, 255]), 'm', 's');
     let rt = if has_text { T_RARITY_TOP_TEXT } else { T_RARITY_TOP_FULL };
     let rw = rarity(cx, img, T_RARITY_RIGHT, rt, 19.0);
     type_line(cx, img, if has_text { T_TYPE_TEXT } else { T_TYPE_FULL }, rw);
@@ -967,7 +997,7 @@ fn render_designation(cx: &mut Ctx, img: &mut Img) {
     let avail = w - 2.0 * rw.max(4.0);
     let size = text::fit_single_line(&name, FontKind::SmallCaps, avail * s, nz(cx.card.name_size, 15.0) * PT_TO_PX * s, 4.0);
     let base = (t + h / 2.0) * s + 0.355 * size;
-    text::draw_anchored(img, FontKind::SmallCaps, size, (l + w / 2.0) * s, base, &name, [255, 239, 128, 255], 'm', 's');
+    text::draw_anchored(img, FontKind::SmallCaps, size, (l + w / 2.0) * s, base, &name, cx.name_ink.unwrap_or([255, 239, 128, 255]), 'm', 's');
     let card = cx.card;
     let shown = card.show_original_name && !card.original_name.trim().is_empty() && card.original_name.trim().to_lowercase() != card.name.trim().to_lowercase();
     let (tl, mut tt, tw, mut th) = D_TEXT;
@@ -980,7 +1010,7 @@ fn render_designation(cx: &mut Ctx, img: &mut Img) {
         let start = nz(card.text_size, 14.0) * PT_TO_PX * s;
         let (size, lines) = text::fit(&runs, tw * s, (th - 4.0) * s, start, 6.0 * s);
         cx.ratio = cx.ratio.min(size / start);
-        text::draw_lines(img, &lines, tl * s, tt * s, tw * s, th * s, size, true);
+        text::draw_lines_ink(img, &lines, tl * s, tt * s, tw * s, th * s, size, true, cx.text_ink);
     }
     original_name(cx, img, D_ORIG_Y, 30.0, 315.0, None);
     pt(cx, img);
@@ -1281,8 +1311,12 @@ pub fn render(card: &Card, opts: &Opts) -> Rendered {
         card
     };
     let sup = support(card);
-    let ink = if card.inverted && sup.inverted { [255, 255, 255, 255] } else { [0, 0, 0, 255] };
-    let mut cx = Ctx { card, s, w, h, opts, ratio: 1.0, ink };
+    let dark = (card.inverted && sup.inverted) || (sup.skin && skin_white_text(&card.skin));
+    let ink = if dark { [255, 255, 255, 255] } else { [0, 0, 0, 255] };
+    let hex = |h: &str| crate::model::parse_hex(h).map(|c| [c[0], c[1], c[2], 255]);
+    // dungeon rooms sit on light floors whatever the frame
+    let base_text = if card.frame == "dungeon" { [0, 0, 0, 255] } else { ink };
+    let mut cx = Ctx { card, s, w, h, opts, ratio: 1.0, ink, name_ink: hex(&card.name_color), text_ink: hex(&card.text_color).unwrap_or(base_text) };
     if card.is_planeswalker() {
         render_pw(&mut cx, &mut img);
     } else if card.frame == "designation" {
@@ -1494,9 +1528,9 @@ fn saga_fit(card: &Card, s: f32) -> SagaFit {
 }
 
 fn saga_frame(cx: &Ctx) -> Arc<Img> {
-    let f = frame_layers(cx, normal_folder(cx), "card.jpg", true);
+    let f = frame_layers(cx, &normal_folder(cx), "card.jpg", true);
     let (w, h, s) = (cx.w, cx.h, cx.s);
-    let key = format!("saga|{}|{}|{}|{}|{w}x{h}", cx.card.color, cx.card.color2, cx.card.land, cx.card.inverted);
+    let key = format!("saga|{}|{}|{}|{}|{}|{w}x{h}", cx.card.color, cx.card.color2, cx.card.land, cx.card.inverted, cx.card.skin);
     cached_layer(key, || {
         let mut out = (*f).clone();
         let px = |x: f32, y: f32| {
@@ -1567,7 +1601,7 @@ fn render_saga(cx: &mut Ctx, img: &mut Img) {
     let mut y = (pt_ + 2.0 + banner_room(cx.card)) * s;
     let rem_h = text::total_height(&fit.reminder) + S_PAD * 2.0 * s;
     if !fit.reminder.is_empty() {
-        text::draw_lines_ink(img, &fit.reminder, (pl + 5.0) * s, y, (S_TEXT_R - pl - 6.0) * s, rem_h, fit.size * 0.86, false, cx.ink);
+        text::draw_lines_ink(img, &fit.reminder, (pl + 5.0) * s, y, (S_TEXT_R - pl - 6.0) * s, rem_h, fit.size * 0.86, false, cx.text_ink);
         y += rem_h;
     }
     let need: Vec<f32> = fit.chapters.iter().map(|(l, x)| (text::total_height(x) + S_PAD * 2.0 * s).max((l.len() as f32 * 26.0 + 4.0) * s)).collect();
@@ -1582,7 +1616,7 @@ fn render_saga(cx: &mut Ctx, img: &mut Img) {
             let sep = if cx.ink[0] > 128 { [235, 235, 235, 150] } else { [70, 60, 50, 170] };
             gfx::line(img, (pl + 3.0) * s, line_y, (pl + pw - 3.0) * s, line_y, 1.2 * s, sep);
         }
-        text::draw_lines_ink(img, lines, S_TEXT_L * s, y, (S_TEXT_R - S_TEXT_L) * s, hh, fit.size, false, cx.ink);
+        text::draw_lines_ink(img, lines, S_TEXT_L * s, y, (S_TEXT_R - S_TEXT_L) * s, hh, fit.size, false, cx.text_ink);
         let cy = y + hh / 2.0;
         let n = labels.len() as f32;
         for (i, lab) in labels.iter().enumerate() {
@@ -1861,7 +1895,7 @@ fn render_dungeon(cx: &mut Ctx, img: &mut Img) {
         let tw = text::width(FontKind::SmallCaps, size, &name);
         let x = if cw > 0.0 { 32.0 * s } else { 187.5 * s - tw / 2.0 };
         let base = (N_NAME.1 + N_NAME.3 / 2.0 + 1.0) * s + 0.355 * size;
-        text::draw(img, FontKind::SmallCaps, size, x, base, &name, [255, 255, 255, 255]);
+        text::draw(img, FontKind::SmallCaps, size, x, base, &name, cx.name_ink.unwrap_or([255, 255, 255, 255]));
     }
     let rooms = dungeon_rooms(&cx.card.rules_text);
     let (size, ratio) = dungeon_fit(cx.card, s);
@@ -1909,7 +1943,7 @@ fn render_dungeon(cx: &mut Ctx, img: &mut Img) {
     }
     for (room, b) in rooms.iter().zip(boxes.iter()) {
         let lines = room_lines(room, &cx.card.name, b.w - 2.0 * DG_PAD * s, size);
-        text::draw_lines(img, &lines, b.x + DG_PAD * s, b.y, b.w - 2.0 * DG_PAD * s, b.h, size, true);
+        text::draw_lines_ink(img, &lines, b.x + DG_PAD * s, b.y, b.w - 2.0 * DG_PAD * s, b.h, size, true, cx.text_ink);
     }
     let tex = gfx::crop(&floor, 0, 0, (240.0 * s) as u32, (20.0 * s) as u32);
     original_name(cx, img, N_ORIG_Y, 29.0, 316.0, Some(tex));

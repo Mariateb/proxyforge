@@ -9,3 +9,7 @@ Borderless frames:
 - designation/* from magic-monarch-emblem.mse-style (Full Magic Pack)
 - dungeon/* from magic-m15-dungeons.mse-style (Full Magic Pack); frames, wall textures and
   floor converted to JPEG, grids and arrow unchanged
+- inverted/* (back-face frames) from magic-m15-altered.mse-style (Full Magic Pack), as JPEG
+- dfc/* transform nodes and symbols from magic-modules.mse-include (dfc, symbols), resized
+- skins/* showcase frames from magic-m15-showcase-praetor, magic-m15-snow,
+  magic-m15-classicshifted, magic-m15-paradox, as JPEG

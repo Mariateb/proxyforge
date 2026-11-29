@@ -102,7 +102,7 @@ pub fn match_art(cards: &[Card], images: &[PathBuf]) -> (HashMap<String, PathBuf
 }
 
 // ---- progress ------------------------------------------------------------------------
-pub const FILTERS: [&str; 7] = ["All cards", "To do", "Done", "Missing art", "Original flavor text", "No proxy name", "Small text"];
+pub const FILTERS: [&str; 8] = ["All cards", "To do", "Done", "Missing art", "Original flavor text", "No proxy name", "Small text", "Duplicates"];
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Issues {

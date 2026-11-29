@@ -121,6 +121,19 @@ pub struct Card {
     pub inverted: bool,
     /// Transform icon in the title bar: "" | sun | moon | modal_front | modal_back | triangle_front | triangle_back ...
     pub transform_icon: String,
+    /// Which deck of the project the card belongs to ("" = no deck).
+    pub deck: String,
+    /// Alternate frame art for the Normal look ("" = standard): praetor, snow, classic, paradox.
+    pub skin: String,
+    /// Art adjustments, -1..1 (0 = unchanged).
+    pub art_brightness: f32,
+    pub art_contrast: f32,
+    pub art_saturation: f32,
+    /// Text colors as hex ("" = automatic).
+    pub name_color: String,
+    pub text_color: String,
+    /// Fingerprint of the card when it was last printed (to print only what changed).
+    pub printed: String,
 }
 
 impl Default for Card {
@@ -170,6 +183,14 @@ impl Default for Card {
             back_only: false,
             inverted: false,
             transform_icon: String::new(),
+            deck: String::new(),
+            skin: String::new(),
+            art_brightness: 0.0,
+            art_contrast: 0.0,
+            art_saturation: 0.0,
+            name_color: String::new(),
+            text_color: String::new(),
+            printed: String::new(),
         }
     }
 }
@@ -200,6 +221,27 @@ impl Card {
             self.id = new_id();
         }
     }
+    /// A fingerprint of everything that shows on the printed card.
+    pub fn print_fingerprint(&self) -> String {
+        let mut c = self.clone();
+        c.printed.clear();
+        c.done = false;
+        c.notes.clear();
+        c.copies = 0;
+        c.deck.clear();
+        let json = serde_json::to_string(&c).unwrap_or_default();
+        // FNV-1a, 64 bit
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in json.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{h:016x}")
+    }
+    /// Changed (or never printed) since the last print.
+    pub fn changed_since_print(&self) -> bool {
+        self.printed != self.print_fingerprint()
+    }
     pub fn is_token(&self) -> bool {
         self.token || self.frame == "designation" || self.type_line.to_lowercase().contains("token") || self.rarity == "T"
     }
@@ -226,6 +268,8 @@ pub struct ProjectSettings {
     /// Add a page of card backs after each page of fronts, for double-sided printing.
     pub print_backs: bool,
     pub back_image: String,
+    /// Deck names in this project (cards say which one they belong to).
+    pub decks: Vec<String>,
     /// Sheet background (hex), e.g. black so a slightly off cut doesn't show white.
     pub page_color: String,
     /// Cut mark color (hex).
@@ -252,6 +296,7 @@ impl Default for ProjectSettings {
             cal_measured_top: 20.0,
             print_backs: false,
             back_image: String::new(),
+            decks: Vec::new(),
             page_color: "#FFFFFF".into(),
             cut_color: "#000000".into(),
         }
@@ -385,6 +430,11 @@ impl Project {
             let _ = fs::create_dir_all(d);
         }
         write_json_atomic(path, &serde_json::to_string(&self.data(true, Some(orig))).map_err(|e| e.to_string())?)
+    }
+
+    /// The project file's text (paths as stored).
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&self.data(false, None)).unwrap_or_default()
     }
 
     pub fn cards_json(&self) -> String {

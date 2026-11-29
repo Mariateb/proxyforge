@@ -12,6 +12,7 @@ mod render;
 mod scryfall;
 mod symbols;
 mod text;
+mod tools;
 mod updater;
 mod util;
 
@@ -54,6 +55,11 @@ fn main() {
     }
     if args.len() >= 3 && args[1] == "--render-test" {
         render_test(&args);
+        return;
+    }
+    if args.len() == 4 && args[1] == "--duplex-test" {
+        let p = model::Project::load(std::path::Path::new(&args[2])).expect("project");
+        export::export_duplex_test(&p, std::path::Path::new(&args[3])).expect("pdf");
         return;
     }
     if args.len() == 4 && args[1] == "--export-pdf" {

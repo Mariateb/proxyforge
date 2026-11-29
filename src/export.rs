@@ -137,12 +137,6 @@ pub fn is_calibrated(st: &ProjectSettings) -> bool {
     calibration(st) != (1.0, 1.0, 0.0, 0.0)
 }
 
-pub fn layout_info(st: &ProjectSettings) -> String {
-    let g = Grid::new(st);
-    let cal = if is_calibrated(st) { " (printer calibration on)" } else { "" };
-    format!("{} × {} cards per page, ~{:.0} dpi{}", g.cols, g.rows, dpi_for_scale(st.export_scale as f32), cal)
-}
-
 // ---- minimal PDF writer -----------------------------------------------------------------
 struct Pdf {
     objs: Vec<Option<Vec<u8>>>,
@@ -493,6 +487,62 @@ pub fn export_test_page(project: &Project, out: &Path) -> Result<(), String> {
     let content = pdf.add(Pdf::stream("", s.as_bytes()));
     let page = pdf.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 {pw:.3} {ph:.3}] /Resources << /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> >> /Contents {content} 0 R >>").into_bytes());
     pdf.set(pages, format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>").into_bytes());
+    pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>").into_bytes());
+    pdf.write(out, root).map_err(|e| e.to_string())
+}
+
+/// Two pages to check double-sided printing: numbered card slots on the front, the same
+/// numbers mirrored on the back. Held up to the light, each number should sit on itself.
+pub fn export_duplex_test(project: &Project, out: &Path) -> Result<(), String> {
+    let st = &project.settings;
+    let g = Grid::new(st);
+    let (w, h) = (g.w, g.h);
+    let (pw, ph) = (w * MM, h * MM);
+    let p = |x: f32, y: f32| format!("{:.3} {:.3}", x * MM, (h - y) * MM);
+    let page_ops = |back: bool| -> String {
+        let mut s = calib_ops(st, pw, ph);
+        s += "0 0 0 RG 0 0 0 rg\n";
+        for i in 0..g.per_page() {
+            let (x0, y0) = g.slot(i);
+            let x = if back { w - x0 - CARD_W_MM } else { x0 };
+            // card outline with a cross through the middle
+            s += "0.6 w\n";
+            s += &format!("{:.3} {:.3} {:.3} {:.3} re S\n", x * MM, (h - y0 - CARD_H_MM) * MM, CARD_W_MM * MM, CARD_H_MM * MM);
+            s += "0.3 w\n";
+            let (cx, cy) = (x + CARD_W_MM / 2.0, y0 + CARD_H_MM / 2.0);
+            s += &format!("{} m {} l S\n", p(cx - 8.0, cy), p(cx + 8.0, cy));
+            s += &format!("{} m {} l S\n", p(cx, cy - 8.0), p(cx, cy + 8.0));
+            let label = format!("{}", i + 1);
+            let size = 40.0;
+            let wmm = label.len() as f32 * size * 0.55 / MM;
+            s += &format!("BT /F2 {size} Tf {} Td ({label}) Tj ET\n", p(cx - wmm / 2.0, cy - 14.0));
+            let side = if back { "BACK" } else { "FRONT" };
+            let sw = side.len() as f32 * 9.0 * 0.6 / MM;
+            s += &format!("BT /F2 9 Tf {} Td ({side}) Tj ET\n", p(cx - sw / 2.0, cy + 22.0));
+            // arrow pointing to the top of the card
+            s += &format!("{} m {} l {} l f\n", p(cx - 4.0, y0 + 10.0), p(cx + 4.0, y0 + 10.0), p(cx, y0 + 5.0));
+        }
+        let note = if back {
+            "Back side. Hold the sheet up to the light: each number should sit right on top of the same number."
+        } else {
+            "Duplex test: print both pages double-sided, flip on the LONG edge, at 100 % / actual size."
+        };
+        s += &format!("BT /F1 8 Tf {} Td ({}) Tj ET\n", p(10.0, h - 4.0), pdf_text(note));
+        s += "Q\n";
+        s
+    };
+    let mut pdf = Pdf::new();
+    let root = pdf.reserve();
+    let pages = pdf.reserve();
+    let f1 = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+    let f2 = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".to_vec());
+    let mut kids = vec![];
+    for back in [false, true] {
+        let content = pdf.add(Pdf::stream("", page_ops(back).as_bytes()));
+        kids.push(pdf.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 {pw:.3} {ph:.3}] /Resources << /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> >> /Contents {content} 0 R >>").into_bytes()));
+    }
+    let k: String = kids.iter().map(|k| format!("{k} 0 R ")).collect();
+    pdf.set(pages, format!("<< /Type /Pages /Kids [{k}] /Count 2 >>").into_bytes());
     pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>").into_bytes());
     pdf.write(out, root).map_err(|e| e.to_string())
 }

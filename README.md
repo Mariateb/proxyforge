@@ -17,6 +17,9 @@ then print them on sheets ready to cut.
   automatically, and tokens can be made two-sided in one click.
 - Print-ready PDF with cards at exactly 63 × 88 mm and a live preview: bleed, gaps, cut marks,
   sheet background color, back faces and card backs for double-sided printing, printer calibration.
+- Several decks per project, deck stats, decklist export, rename from a list, duplicate warnings.
+- Card presets, showcase frames, text colors, art adjustments, a set symbol maker.
+- Pack a project with all its pictures into one .zip to share it.
 - Updates itself: when a new version is out, click **Update now**.
 - Help built in (F1).
 

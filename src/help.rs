@@ -82,8 +82,18 @@ Dungeons have no art.",
    • Borderless: the art fills the whole card, on every look.
    • Legendary crown, Land texture, Big mana symbol.
    • Back-face colors: darker frame with white text, like the back of transforming cards.
-   • Transform icon: sun, moon, modal triangles and more, in a circle at the start of the title.
+   • Transform icon: sun, moon, modal triangles and more, at the start of the title.
+   • Frame art: showcase frames (Praetor, Snow, Classic shifted, Paradox) for Normal and Saga.
 Options that don't fit a look are greyed out.
+
+Presets
+   Frame > Presets saves a card's look, options, colors and text sizes under a name.
+   Pick a preset to apply it to the selected cards. Presets work in every project.
+
+Text and art
+   Details > Text colors: your own color for the name and the rules text.
+   Details > Quick sizes: smaller or larger text in one click.
+   Art > Adjust the art: brightness, contrast and saturation (the image file isn't changed).
 
 Colors
    Pick a color for each of the two color slots. Two different colors make a two-color frame.
@@ -116,6 +126,8 @@ Settings
    • Sheet background: the color around the cards and in their rounded corners.
      Black (with white marks) hides small cutting errors best.
    • The preview on the right updates as you change settings; click it to enlarge.
+   • Print \"Changed since last print\" to reprint only cards that are new or edited since your last PDF.
+   • The Sheet column in the card list shows which sheet each card lands on.
 
 Cards print the wrong size?
    Use Printer calibration in the Export window: print the test page, measure it with a ruler,
@@ -139,8 +151,38 @@ Common card back
 
 Each sheet is followed by its back page, mirrored so each back lands behind its card.
 Print double-sided and flip on the LONG edge.
+Export > Backs > Duplex test sheet prints two numbered pages to check your printer first.
 
 If backs come out shifted, check your printer's duplex settings and print one test sheet first.",
+    ),
+    (
+        "Decks, stats & sharing",
+        "Decks
+   One project can hold several decks. The tabs above the card list show one deck at a time;
+   ➕ Deck adds one, right-click a tab to rename or delete it. Right-click cards > Move to deck.
+   New cards go into the deck you're looking at, and printing uses that deck.
+
+Copies
+   Change the number in the × column of the card list directly (drag or type).
+
+Duplicates
+   ⚠ in the list marks two cards with the same proxy name, or the same real card twice.
+   The \"Duplicates\" filter lists them.
+
+Rename from a list (Card menu)
+   Paste lines like \"Yuuma, Avaricious Beast God = The Locust God\" to name many cards at once.
+
+Set symbol maker (Card menu, or Details > Make a set symbol)
+   A simple set symbol: shape, letters and rarity color, for one card, the selection or a deck.
+
+Deck stats (View menu)
+   Mana curve, colors, card types and how far along your proxies are.
+
+Export decklist (File menu)
+   Real names for Moxfield or Archidekt, or with your proxy names to import back into ProxyForge.
+
+Pack project into a .zip (File menu)
+   The project and every picture in one file. On another computer: File > Open packed project.",
     ),
     (
         "Keyboard shortcuts",

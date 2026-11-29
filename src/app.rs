@@ -110,6 +110,14 @@ pub struct App {
     title: String,
     allow_close: bool,
     // help & updates
+    /// Deck shown in the list (None = all cards).
+    pub deck: Option<String>,
+    deck_rename: Option<(String, String)>,
+    pub tools: crate::tools::Tools,
+    /// Fingerprints of the cards in the PDF being saved; stored once it succeeds.
+    pub pending_printed: Vec<(String, String)>,
+    /// Saved card style presets (shared by all projects).
+    pub presets: Vec<(String, serde_json::Value)>,
     pub help_open: bool,
     pub help_topic: usize,
     auto_update: bool,
@@ -215,6 +223,11 @@ impl App {
             last_autosave: Instant::now(),
             title: String::new(),
             allow_close: false,
+            deck: None,
+            deck_rename: None,
+            tools: Default::default(),
+            pending_printed: vec![],
+            presets: crate::tools::load_presets(),
             help_open: false,
             help_topic: 0,
             auto_update: prefs()["update_check"].as_bool().unwrap_or(true),
@@ -377,6 +390,11 @@ impl App {
         if !st.default_artist.is_empty() && (c.artist.is_empty() || (imported && st.defaults_on_import)) {
             c.artist = st.default_artist.clone();
         }
+        if c.deck.is_empty() {
+            if let Some(d) = &self.deck {
+                c.deck = d.clone();
+            }
+        }
         if !imported || st.defaults_on_import {
             if !st.default_set_code.is_empty() {
                 c.set_code = st.default_set_code.clone();
@@ -400,6 +418,32 @@ impl App {
         let e = !c.art_path.is_empty() && self.project.resolve(&c.art_path).exists();
         self.art_exists.insert(c.id.clone(), (c.art_path.clone(), e));
         e
+    }
+
+    /// Is the card in the deck shown in the list?
+    pub fn in_view(&self, c: &Card) -> bool {
+        match &self.deck {
+            None => true,
+            Some(d) => &c.deck == d,
+        }
+    }
+
+    /// The cards the "All cards" export prints: the shown deck, plus back faces they use.
+    pub fn view_cards(&self) -> Vec<Card> {
+        let mut v: Vec<Card> = self.project.cards.iter().filter(|c| self.in_view(c)).cloned().collect();
+        let extra: Vec<Card> = v.iter().filter_map(|c| crate::export::back_face(&self.project, c).cloned()).filter(|b| !v.iter().any(|x| x.id == b.id)).collect();
+        v.extend(extra);
+        v
+    }
+
+    pub fn deck_names(&self) -> Vec<String> {
+        let mut v = self.project.settings.decks.clone();
+        for c in &self.project.cards {
+            if !c.deck.is_empty() && !v.contains(&c.deck) {
+                v.push(c.deck.clone());
+            }
+        }
+        v
     }
 
     pub fn issues(&mut self, c: &Card) -> util::Issues {
@@ -803,10 +847,22 @@ impl App {
             },
             JobResult::Exported(r) => match r {
                 Ok((m, p)) => {
+                    let printed = std::mem::take(&mut self.pending_printed);
+                    if !printed.is_empty() {
+                        for c in self.project.cards.iter_mut() {
+                            if let Some((_, f)) = printed.iter().find(|(id, _)| *id == c.id) {
+                                c.printed = f.clone();
+                            }
+                        }
+                        self.dirty = true;
+                    }
                     self.toast(m.replace('\n', " "));
                     self.confirm = Some(Confirm::Opened(m, p));
                 }
-                Err(e) => self.message("Export failed", e),
+                Err(e) => {
+                    self.pending_printed.clear();
+                    self.message("Export failed", e)
+                }
             },
             JobResult::Pages(pages, total) => dialogs::open_pages(self, ctx, pages, total),
             JobResult::Flavors(r) => match r {
@@ -948,6 +1004,17 @@ impl App {
                     self.save_as();
                 }
                 ui.separator();
+                if ui.button("Pack project into a .zip…").on_hover_text("The project and all its pictures in one file, to share or move to another computer").clicked() {
+                    ui.close();
+                    crate::tools::pack_dialog(self);
+                }
+                if ui.button("Open packed project (.zip)…").clicked() {
+                    ui.close();
+                    if !self.dirty || self.project.cards.is_empty() || self.save() {
+                        crate::tools::unpack_dialog(self);
+                    }
+                }
+                ui.separator();
                 if ui.button("Import decklist from Scryfall…").clicked() {
                     ui.close();
                     dialogs::open_decklist(self);
@@ -972,6 +1039,10 @@ impl App {
                 if ui.button("Export current card as PNG…").clicked() {
                     ui.close();
                     self.export_current_png();
+                }
+                if ui.button("Export decklist…").clicked() {
+                    ui.close();
+                    crate::tools::open_decklist(self);
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
@@ -1015,6 +1086,14 @@ impl App {
                     ui.close();
                     self.move_card(1);
                 }
+                if ui.button("Rename from a list…").clicked() {
+                    ui.close();
+                    crate::tools::open_rename(self);
+                }
+                if ui.button("Set symbol maker…").clicked() {
+                    ui.close();
+                    crate::tools::open_symbol(self);
+                }
                 if ui.button("Make tokens two-sided…").clicked() {
                     ui.close();
                     dialogs::open_token_pairs(self);
@@ -1053,6 +1132,10 @@ impl App {
                 }
             });
             ui.menu_button("View", |ui| {
+                if ui.button("📊 Deck stats").clicked() {
+                    ui.close();
+                    self.tools.stats = true;
+                }
                 if ui.checkbox(&mut self.dark, "Dark mode").changed() {
                     apply_theme(ui.ctx(), self.dark);
                     save_pref("theme", serde_json::json!(if self.dark { "dark" } else { "light" }));
@@ -1132,7 +1215,162 @@ impl App {
         });
     }
 
+    fn deck_tabs(&mut self, ui: &mut egui::Ui) {
+        let decks = self.deck_names();
+        let mut pick: Option<Option<String>> = None;
+        let mut action: Option<(&'static str, String)> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let count = |d: Option<&String>| self.project.cards.iter().filter(|c| !c.back_only && d.is_none_or(|d| &c.deck == d)).count();
+            if ui.add(egui::Button::selectable(self.deck.is_none(), format!("All cards  {}", count(None)))).clicked() {
+                pick = Some(None);
+            }
+            for d in &decks {
+                let sel = self.deck.as_ref() == Some(d);
+                let r = ui.add(egui::Button::selectable(sel, format!("{d}  {}", count(Some(d)))));
+                if r.clicked() {
+                    pick = Some(Some(d.clone()));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Rename…").clicked() {
+                        action = Some(("rename", d.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Delete deck (keeps the cards)").clicked() {
+                        action = Some(("delete", d.clone()));
+                        ui.close();
+                    }
+                });
+            }
+            if ui.small_button("➕ Deck").on_hover_text("Add a deck to this project. Right-click a deck to rename or delete it.").clicked() {
+                action = Some(("new", String::new()));
+            }
+        });
+        if let Some(p) = pick {
+            self.deck = p;
+        }
+        match action {
+            Some(("new", _)) => {
+                let mut n = 1;
+                let decks = self.deck_names();
+                while decks.contains(&format!("Deck {n}")) {
+                    n += 1;
+                }
+                let name = format!("Deck {n}");
+                self.project.settings.decks.push(name.clone());
+                self.deck = Some(name.clone());
+                self.deck_rename = Some((name.clone(), name));
+                self.changed();
+            }
+            Some(("rename", d)) => self.deck_rename = Some((d.clone(), d)),
+            Some(("delete", d)) => {
+                self.project.settings.decks.retain(|x| *x != d);
+                for c in self.project.cards.iter_mut() {
+                    if c.deck == d {
+                        c.deck.clear();
+                    }
+                }
+                if self.deck.as_ref() == Some(&d) {
+                    self.deck = None;
+                }
+                self.changed();
+            }
+            _ => {}
+        }
+        // rename box
+        if let Some((old, mut new)) = self.deck_rename.take() {
+            let mut keep = true;
+            ui.horizontal(|ui| {
+                ui.label("Deck name");
+                let r = ui.add(egui::TextEdit::singleline(&mut new).desired_width(180.0));
+                if ui.ctx().memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button("OK").clicked() || enter {
+                    let new_t = new.trim().to_string();
+                    if !new_t.is_empty() && new_t != old && !self.deck_names().contains(&new_t) {
+                        for d in self.project.settings.decks.iter_mut() {
+                            if *d == old {
+                                *d = new_t.clone();
+                            }
+                        }
+                        for c in self.project.cards.iter_mut() {
+                            if c.deck == old {
+                                c.deck = new_t.clone();
+                            }
+                        }
+                        if self.deck.as_ref() == Some(&old) {
+                            self.deck = Some(new_t);
+                        }
+                        self.changed();
+                    }
+                    keep = false;
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    keep = false;
+                }
+            });
+            if keep {
+                self.deck_rename = Some((old, new));
+            }
+        }
+    }
+
+    /// Which sheet(s) each printed card lands on, for the shown deck.
+    fn sheet_numbers(&self) -> HashMap<String, (usize, usize)> {
+        let g = crate::export::Grid::new(&self.project.settings);
+        let per = g.per_page().max(1);
+        let cards = self.view_cards();
+        let mut out = HashMap::new();
+        let mut n = 0usize;
+        for c in cards.iter().filter(|c| !c.back_only) {
+            let k = c.copies.max(0) as usize;
+            if k == 0 {
+                continue;
+            }
+            out.insert(c.id.clone(), (n / per + 1, (n + k - 1) / per + 1));
+            n += k;
+        }
+        out
+    }
+
+    /// Cards sharing a proxy name, or the same real card twice (basic lands and tokens aside).
+    pub fn duplicates(&self) -> HashMap<String, String> {
+        let mut by_name: HashMap<String, Vec<&Card>> = HashMap::new();
+        let mut by_real: HashMap<String, Vec<&Card>> = HashMap::new();
+        for c in self.project.cards.iter().filter(|c| self.in_view(c)) {
+            let n = c.name.trim().to_lowercase();
+            if !n.is_empty() && n != "new card" {
+                by_name.entry(n).or_default().push(c);
+            }
+            let basic = c.type_line.to_lowercase().contains("basic");
+            let r = c.original_name.trim().to_lowercase();
+            if !r.is_empty() && !basic && !c.is_token() {
+                by_real.entry(r).or_default().push(c);
+            }
+        }
+        let mut out = HashMap::new();
+        for v in by_real.values().filter(|v| v.len() > 1) {
+            for c in v {
+                out.insert(c.id.clone(), format!("Same real card as another card ({})", c.original_name));
+            }
+        }
+        for v in by_name.values().filter(|v| v.len() > 1) {
+            for c in v {
+                // two-sided tokens copy their card on purpose
+                if c.is_token() || c.back_only || !c.back.is_empty() {
+                    continue;
+                }
+                out.insert(c.id.clone(), format!("Same proxy name as another card ({})", c.name));
+            }
+        }
+        out
+    }
+
     fn card_list(&mut self, ui: &mut egui::Ui) {
+        self.deck_tabs(ui);
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label("Search");
             ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width((ui.available_width() - 260.0).max(80.0)).hint_text("name, real name or type"));
@@ -1153,7 +1391,18 @@ impl App {
         let tf = self.type_filter.clone();
         let cards = self.project.cards.clone();
         let mut rows: Vec<(usize, String)> = vec![];
+        let sheets = self.sheet_numbers();
+        let dups = self.duplicates();
+        let decks = self.deck_names();
+        let mut copies_edit: Option<(usize, i64)> = None;
+        let mut move_to: Option<String> = None;
         for (i, c) in cards.iter().enumerate() {
+            if !self.in_view(c) {
+                continue;
+            }
+            if pf == "Duplicates" && !dups.contains_key(&c.id) {
+                continue;
+            }
             if !flt.is_empty() && !c.name.to_lowercase().contains(&flt) && !c.original_name.to_lowercase().contains(&flt) && !c.type_line.to_lowercase().contains(&flt) {
                 continue;
             }
@@ -1181,8 +1430,9 @@ impl App {
             .column(Column::exact(22.0))
             .column(Column::remainder().at_least(60.0).clip(true))
             .column(Column::remainder().at_least(50.0).clip(true))
-            .column(Column::exact(118.0))
-            .column(Column::exact(28.0));
+            .column(Column::exact(104.0))
+            .column(Column::exact(38.0))
+            .column(Column::exact(44.0));
         if let Some(id) = &scroll_to {
             if let Some(pos) = rows.iter().position(|(i, _)| cards[*i].id == *id) {
                 tb = tb.scroll_to_row(pos, None);
@@ -1201,7 +1451,10 @@ impl App {
                 ui.strong("Type");
             });
             h.col(|ui| {
-                ui.strong("×").on_hover_text("Copies to print");
+                ui.strong("Sheet").on_hover_text("Which printed sheet the card lands on");
+            });
+            h.col(|ui| {
+                ui.strong("×").on_hover_text("Copies to print (drag or type)");
             });
         })
         .body(|body| {
@@ -1215,7 +1468,10 @@ impl App {
                     Some(cl) => RichText::new(t).color(cl),
                     None => RichText::new(t),
                 };
+                let dup = dups.get(&c.id);
                 let (icon, icol) = if small {
+                    ("⚠", warn)
+                } else if dup.is_some() {
                     ("⚠", warn)
                 } else if status.starts_with('✔') {
                     ("✔", ok)
@@ -1223,7 +1479,11 @@ impl App {
                     ("○", muted)
                 };
                 row.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new(icon).color(icol)).selectable(false)).on_hover_text(status.as_str());
+                    let tip = match dup {
+                        Some(d) => format!("{status}\n{d}"),
+                        None => status.clone(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(icon).color(icol)).selectable(false)).on_hover_text(tip);
                 });
                 row.col(|ui| {
                     // ↻ has a back face, ↪ is only printed as a back
@@ -1238,7 +1498,25 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&t).color(muted)).truncate().selectable(false)).on_hover_text(c.type_line.as_str());
                 });
                 row.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new(c.copies.to_string()).color(muted)).selectable(false));
+                    let t = if c.back_only {
+                        "back".to_string()
+                    } else {
+                        match sheets.get(&c.id) {
+                            Some((a, b)) if a == b => a.to_string(),
+                            Some((a, b)) => format!("{a}–{b}"),
+                            None => "–".into(),
+                        }
+                    };
+                    ui.add(egui::Label::new(RichText::new(t).color(muted).small()).selectable(false));
+                });
+                row.col(|ui| {
+                    if c.back_only {
+                        return;
+                    }
+                    let mut n = c.copies;
+                    if ui.add(egui::DragValue::new(&mut n).range(0..=99).speed(0.1)).on_hover_text("Copies to print").changed() {
+                        copies_edit = Some((*i, n));
+                    }
                 });
                 let resp = row.response();
                 if resp.clicked() {
@@ -1257,6 +1535,22 @@ impl App {
                             menu_action = Some((idx, act));
                             ui.close();
                         }
+                    }
+                    if !decks.is_empty() {
+                        ui.separator();
+                        ui.menu_button("Move to deck", |ui| {
+                            for d in &decks {
+                                if ui.button(d).clicked() {
+                                    move_to = Some(d.clone());
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("No deck").clicked() {
+                                move_to = Some(String::new());
+                                ui.close();
+                            }
+                        });
                     }
                 });
             });
@@ -1283,6 +1577,26 @@ impl App {
             }
             self.drag_crop = None;
         }
+        if let Some((i, n)) = copies_edit {
+            self.project.cards[i].copies = n;
+            self.changed();
+        }
+        if let Some(d) = move_to {
+            let sel = self.selected.clone();
+            for c in self.project.cards.iter_mut() {
+                if sel.contains(&c.id) {
+                    c.deck = d.clone();
+                    // a back face follows its front
+                }
+            }
+            let backs: Vec<String> = self.project.cards.iter().filter(|c| sel.contains(&c.id)).map(|c| c.back.clone()).filter(|b| !b.is_empty()).collect();
+            for c in self.project.cards.iter_mut() {
+                if backs.contains(&c.id) {
+                    c.deck = d.clone();
+                }
+            }
+            self.changed();
+        }
         if let Some((i, act)) = menu_action {
             let id = cards[i].id.clone();
             match act {
@@ -1296,7 +1610,7 @@ impl App {
         }
         // list keys: Up/Down select, Alt+Up/Down reorder, Del deletes
         let focused_text = ui.ctx().memory(|m| m.focused().is_some());
-        let dialog_open = self.confirm.is_some() || self.dialogs.any_open();
+        let dialog_open = self.confirm.is_some() || self.dialogs.any_open() || self.tools.any_open();
         if !focused_text && !dialog_open {
             let (del, alt, nup, ndown) = ui.ctx().input(|i| (i.key_pressed(Key::Delete), i.modifiers.alt, i.num_presses(Key::ArrowUp), i.num_presses(Key::ArrowDown)));
             let (up, down) = (nup > 0, ndown > 0);
@@ -1503,6 +1817,7 @@ impl eframe::App for App {
 
         dialogs::show_all(self, ctx);
         crate::help::show(self, ctx);
+        crate::tools::show(self, ctx);
         if let Some(t) = &self.toast {
             if Instant::now() > t.until {
                 self.toast = None;

@@ -1,21 +1,23 @@
-**New in 3.3.0**
+**New in 3.4.0**
 
-**Double-faced cards and two-sided tokens**
-- Any card can go on the back of another (Card tab > Back side, or "New back").
-  The back face prints on the back page, right behind its card.
-- Cards with two faces from Scryfall (transform, modal double-faced) are linked automatically,
-  with their sun/moon or triangle icons.
-- Card > Make tokens two-sided…: put different tokens back to back to save paper, or the same token on both sides.
-- "Show the back" under the preview flips between the two faces.
+**Look & customization**
+- Transform icons rebuilt from the real layers (disc, rim and icon), like printed double-faced cards.
+- Showcase frame art for Normal and Saga cards: Praetor, Snow, Classic shifted, Paradox.
+- Card presets: save a card's style (look, options, colors, text sizes) and apply it to other cards, in any project.
+- Text colors for the name and rules text, and quick Small / Large text sizes.
+- Art adjustments: brightness, contrast and saturation.
+- Set symbol maker: shape, letters and rarity color.
+- Cleaner editor: one row of looks, options as toggles, colors side by side.
 
-**Mix and match frames**
-- Pick a look (Normal, Planeswalker, Saga, Dungeon, Monarch) and combine any options on top:
-  Token, Borderless (now on every look), Legendary crown, Land texture, Big mana symbol.
-- New: Back-face colors (darker frame, white text) and Transform icons (sun, moon, modal, and more).
-- Sagas and Monarch cards can have power/toughness.
+**Decks**
+- Several decks in one project, with tabs above the card list.
+- Deck stats: mana curve, colors, card types, proxy progress.
+- Export a decklist (real names, or with your proxy names).
+- Rename many cards from a pasted list ("Proxy name = Real card").
+- Duplicate warnings, and a Duplicates filter.
+- Change copies directly in the card list; the Sheet column shows where each card prints.
 
-**New export window**
-- Cleaner layout with a live preview of the sheets (fronts and backs) that updates as you change settings.
-- Sheet color swatches, back image thumbnail, and a count of sheets before you save.
-
-Existing projects open as before: old token cards become Normal + Token.
+**Printing & sharing**
+- Print only what changed since your last PDF.
+- Duplex test sheet to check double-sided alignment.
+- Pack a project and all its pictures into one .zip, and open it on another computer.
