@@ -129,6 +129,8 @@ pub struct App {
     /// Card list sorted by a column (view only): (column, ascending).
     list_sort: Option<(u8, bool)>,
     drag_row: Option<String>,
+    /// category being renamed in the card list: (old name, text typed, focus asked)
+    cat_rename: Option<(String, String, bool)>,
     pub help_open: bool,
     pub help_topic: usize,
     auto_update: bool,
@@ -253,6 +255,7 @@ impl App {
             recent_cards: vec![],
             list_sort: None,
             drag_row: None,
+            cat_rename: None,
             help_open: false,
             help_topic: 0,
             auto_update: prefs()["update_check"].as_bool().unwrap_or(true),
@@ -436,7 +439,136 @@ impl App {
         self.current.as_deref().and_then(|id| self.idx(id))
     }
 
+    // ------------------------------------------------------------------ categories
+    /// Category names in list order: the saved order, then any others in card order.
+    pub fn category_order(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.project.settings.categories.iter().filter(|c| !c.is_empty()).cloned().collect();
+        for c in &self.project.cards {
+            if !c.category.is_empty() && !out.contains(&c.category) {
+                out.push(c.category.clone());
+            }
+        }
+        out
+    }
+
+    /// Store the current order (so empty categories and the order survive).
+    fn keep_category_order(&mut self) {
+        self.project.settings.categories = self.category_order();
+    }
+
+    pub fn set_category(&mut self, ids: &[String], name: &str) {
+        self.keep_category_order();
+        if !name.is_empty() && !self.project.settings.categories.iter().any(|c| c == name) {
+            self.project.settings.categories.push(name.to_string());
+        }
+        for c in self.project.cards.iter_mut() {
+            if ids.contains(&c.id) {
+                c.category = name.to_string();
+            }
+        }
+        self.changed();
+    }
+
+    /// A new, empty category with a free name; the list starts renaming it.
+    pub fn new_category(&mut self) -> String {
+        let have = self.category_order();
+        let mut name = "New category".to_string();
+        let mut n = 2;
+        while have.contains(&name) {
+            name = format!("New category {n}");
+            n += 1;
+        }
+        self.keep_category_order();
+        self.project.settings.categories.push(name.clone());
+        self.dirty = true;
+        self.cat_rename = Some((name.clone(), name.clone(), false));
+        name
+    }
+
+    pub fn rename_category(&mut self, old: &str, new: &str) {
+        let new = new.trim();
+        if new.is_empty() || new == old {
+            return;
+        }
+        self.keep_category_order();
+        let merge = self.project.settings.categories.iter().any(|c| c == new);
+        if merge {
+            self.project.settings.categories.retain(|c| c != old);
+        } else {
+            for c in self.project.settings.categories.iter_mut() {
+                if c == old {
+                    *c = new.to_string();
+                }
+            }
+        }
+        let col = &mut self.project.settings.collapsed;
+        if col.iter().any(|c| c == old) {
+            col.retain(|c| c != old);
+            if !col.iter().any(|c| c == new) {
+                col.push(new.to_string());
+            }
+        }
+        for c in self.project.cards.iter_mut() {
+            if c.category == old {
+                c.category = new.to_string();
+            }
+        }
+        self.changed();
+        self.toast(if merge { format!("Moved the cards of \"{old}\" into \"{new}\".") } else { format!("Renamed to \"{new}\".") });
+    }
+
+    /// Remove a category; its cards stay, without a category.
+    pub fn delete_category(&mut self, name: &str) {
+        self.keep_category_order();
+        self.project.settings.categories.retain(|c| c != name);
+        self.project.settings.collapsed.retain(|c| c != name);
+        for c in self.project.cards.iter_mut() {
+            if c.category == name {
+                c.category.clear();
+            }
+        }
+        self.changed();
+    }
+
+    pub fn move_category(&mut self, name: &str, by: i64) {
+        self.keep_category_order();
+        let v = &mut self.project.settings.categories;
+        if let Some(i) = v.iter().position(|c| c == name) {
+            let j = (i as i64 + by).clamp(0, v.len() as i64 - 1) as usize;
+            let x = v.remove(i);
+            v.insert(j, x);
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_category(&mut self, name: &str) {
+        let col = &mut self.project.settings.collapsed;
+        if col.iter().any(|c| c == name) {
+            col.retain(|c| c != name);
+        } else {
+            col.push(name.to_string());
+        }
+        self.dirty = true;
+    }
+
+    pub fn fold_all(&mut self, fold: bool) {
+        self.project.settings.collapsed.clear();
+        if fold {
+            let mut all = self.category_order();
+            all.push(String::new());
+            self.project.settings.collapsed = all;
+        }
+        self.dirty = true;
+    }
+
     pub fn select(&mut self, id: &str) {
+        // a card picked from elsewhere (palette, recent, arrows) opens its folded category
+        if let Some(cat) = self.project.cards.iter().find(|c| c.id == id).map(|c| c.category.clone()) {
+            if self.project.settings.collapsed.contains(&cat) {
+                self.project.settings.collapsed.retain(|x| *x != cat);
+                self.dirty = true;
+            }
+        }
         self.recent_cards.retain(|x| x != id);
         self.recent_cards.insert(0, id.to_string());
         self.recent_cards.truncate(12);
@@ -1640,10 +1772,47 @@ impl App {
                 if asc { o } else { o.reverse() }
             });
         }
+        // ---- categories: a header row per category, its cards under it (unless folded)
+        enum LRow {
+            Head(String, usize, i64),
+            Card(usize, String),
+        }
+        let filtering = !flt.is_empty() || tf != util::TYPE_FILTERS[0] || pf != util::FILTERS[0];
+        let grouped = !self.project.settings.categories.is_empty() || cards.iter().any(|c| !c.category.is_empty() && self.in_view(c));
+        let collapsed = self.project.settings.collapsed.clone();
+        let cat_list = self.category_order();
+        let mut display: Vec<LRow> = vec![];
+        if grouped {
+            let mut order = cat_list.clone();
+            order.push(String::new());
+            for cat in &order {
+                let members: Vec<&(usize, String)> = rows.iter().filter(|(i, _)| cards[*i].category == *cat).collect();
+                if members.is_empty() && (cat.is_empty() || filtering) {
+                    continue;
+                }
+                let printed: Vec<&Card> = members.iter().map(|(i, _)| &cards[*i]).filter(|c| !c.back_only).collect();
+                display.push(LRow::Head(cat.clone(), printed.len(), printed.iter().map(|c| c.copies.max(0)).sum()));
+                if !collapsed.contains(cat) {
+                    display.extend(members.iter().map(|(i, st)| LRow::Card(*i, st.clone())));
+                }
+            }
+        } else {
+            display = rows.iter().map(|(i, st)| LRow::Card(*i, st.clone())).collect();
+        }
+        // the cards as shown, top to bottom (arrow keys and Shift+click follow this)
+        let vis: Vec<(usize, String)> = display
+            .iter()
+            .filter_map(|r| match r {
+                LRow::Card(i, st) => Some((*i, st.clone())),
+                LRow::Head(..) => None,
+            })
+            .collect();
         let ok = if self.dark { Color32::from_rgb(110, 220, 140) } else { Color32::from_rgb(21, 128, 61) };
         let warn = if self.dark { Color32::from_rgb(251, 191, 36) } else { Color32::from_rgb(180, 83, 9) };
         let muted = ui.visuals().weak_text_color();
-        if rows.is_empty() {
+        let head_bg = ui.visuals().widgets.inactive.weak_bg_fill;
+        let head_text = ui.visuals().strong_text_color();
+        if display.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 let msg = if self.project.cards.is_empty() {
@@ -1667,7 +1836,13 @@ impl App {
         }
         let mut clicked: Option<(usize, Modifiers)> = None;
         let mut drag_start: Option<String> = None;
-        let mut row_rects: Vec<(String, egui::Rect)> = vec![];
+        // (card id or "" for a header, its category, rect) while dragging
+        let mut row_rects: Vec<(String, String, egui::Rect)> = vec![];
+        let mut head_action: Option<(String, &'static str)> = None;
+        let mut rename = self.cat_rename.clone();
+        let mut rename_done: Option<Option<(String, String)>> = None;
+        let mut move_cat: Option<String> = None;
+        let mut new_cat = false;
         let scroll_to = self.editor.scroll_to.take();
         use egui_extras::{Column, TableBuilder};
         let mut tb = TableBuilder::new(ui)
@@ -1683,7 +1858,7 @@ impl App {
             .column(Column::exact(38.0))
             .column(Column::exact(44.0));
         if let Some(id) = &scroll_to {
-            if let Some(pos) = rows.iter().position(|(i, _)| cards[*i].id == *id) {
+            if let Some(pos) = display.iter().position(|r| matches!(r, LRow::Card(i, _) if cards[*i].id == *id)) {
                 tb = tb.scroll_to_row(pos, None);
             }
         }
@@ -1711,8 +1886,96 @@ impl App {
             h.col(|ui| head(ui, 4, "×", "Copies to print: drag or type, or + / − on the selected cards (click to sort)", &mut sort_click));
         })
         .body(|body| {
-            body.rows(26.0, rows.len(), |mut row| {
-                let (i, status) = &rows[row.index()];
+            body.rows(26.0, display.len(), |mut row| {
+                let (i, status) = match &display[row.index()] {
+                    LRow::Card(i, st) => (i, st),
+                    LRow::Head(cat, n, copies) => {
+                        let cat = cat.clone();
+                        let open = !collapsed.contains(&cat);
+                        let bg = head_bg;
+                        let shade = |ui: &mut egui::Ui| {
+                            let r = ui.max_rect().expand2(egui::vec2(ui.spacing().item_spacing.x, 2.0));
+                            ui.painter().rect_filled(r, 0.0, bg);
+                        };
+                        row.col(|ui| {
+                            shade(ui);
+                            ui.add(egui::Label::new(RichText::new(if open { "⏷" } else { "⏵" }).strong()).selectable(false));
+                        });
+                        let mut renaming = false;
+                        let (_, c1) = row.col(|ui| {
+                            shade(ui);
+                            match rename.as_mut() {
+                                Some((old, buf, asked)) if *old == cat => {
+                                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width()).hint_text("Category name"));
+                                    // ask until it has the keyboard (the click that started it can take it back)
+                                    if !*asked {
+                                        r.request_focus();
+                                        if r.has_focus() {
+                                            *asked = true;
+                                        }
+                                    }
+                                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                        rename_done = Some(None);
+                                    } else if *asked && !r.has_focus() {
+                                        rename_done = Some(Some((old.clone(), buf.clone())));
+                                    }
+                                    renaming = true;
+                                }
+                                _ => {}
+                            }
+                        });
+                        let (_, c2) = row.col(|ui| shade(ui));
+                        row.col(|ui| {
+                            shade(ui);
+                            ui.add(egui::Label::new(RichText::new(format!("{n} card{}", if *n == 1 { "" } else { "s" })).color(muted).small()).selectable(false));
+                        });
+                        row.col(|ui| shade(ui));
+                        row.col(|ui| {
+                            shade(ui);
+                            ui.add(egui::Label::new(RichText::new(copies.to_string()).color(muted).small()).selectable(false)).on_hover_text("Copies to print in this category");
+                        });
+                        let resp = row.response();
+                        if !renaming {
+                            // the title runs across the name and real card columns
+                            let area = egui::Rect::from_min_max(c1.rect.left_top(), c2.rect.right_bottom()).shrink2(egui::vec2(4.0, 0.0));
+                            let name = if cat.is_empty() { "No category" } else { cat.as_str() };
+                            let font = if cat.is_empty() { egui::FontId::proportional(14.0) } else { egui::FontId::new(14.5, egui::FontFamily::Proportional) };
+                            let col = if cat.is_empty() { muted } else { head_text };
+                            let painter = resp.ctx.layer_painter(resp.layer_id).with_clip_rect(area.intersect(resp.interact_rect));
+                            painter.text(area.left_center(), egui::Align2::LEFT_CENTER, name, font, col);
+                        }
+                        if self.drag_row.is_some() {
+                            row_rects.push((String::new(), cat.clone(), resp.rect));
+                        }
+                        if resp.double_clicked() && !cat.is_empty() {
+                            head_action = Some((cat.clone(), "rename"));
+                        } else if resp.clicked() {
+                            head_action = Some((cat.clone(), "toggle"));
+                        }
+                        resp.on_hover_text(if cat.is_empty() { "Click to fold or unfold" } else { "Click to fold or unfold, double-click to rename" }).context_menu(|ui| {
+                            let mut item = |ui: &mut egui::Ui, label: &str, act: &'static str| {
+                                if ui.button(label).clicked() {
+                                    head_action = Some((cat.clone(), act));
+                                    ui.close();
+                                }
+                            };
+                            if !cat.is_empty() {
+                                item(ui, "Rename…", "rename");
+                                item(ui, "Move up", "up");
+                                item(ui, "Move down", "down");
+                                ui.separator();
+                            }
+                            item(ui, "New category", "new");
+                            item(ui, "Fold all", "fold");
+                            item(ui, "Unfold all", "unfold");
+                            if !cat.is_empty() {
+                                ui.separator();
+                                item(ui, "Remove category (keeps the cards)", "delete");
+                            }
+                        });
+                        return;
+                    }
+                };
                 let c = &cards[*i];
                 row.set_selected(self.selected.contains(&c.id));
                 let small = self.small_text.contains_key(&c.id) && !c.done;
@@ -1779,11 +2042,11 @@ impl App {
                     clicked = Some((*i, ui_mods(&resp)));
                 }
                 // drag a row to move the card (in your own order only)
-                if resp.drag_started() && cur_sort.is_none() {
+                if resp.drag_started() && (cur_sort.is_none() || grouped) {
                     drag_start = Some(c.id.clone());
                 }
                 if self.drag_row.is_some() {
-                    row_rects.push((c.id.clone(), resp.rect));
+                    row_rects.push((c.id.clone(), c.category.clone(), resp.rect));
                 }
                 if resp.secondary_clicked() && !self.selected.contains(&c.id) {
                     clicked = Some((*i, Modifiers::NONE));
@@ -1799,8 +2062,27 @@ impl App {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    ui.menu_button("Move to category", |ui| {
+                        for k in &cat_list {
+                            if ui.add_enabled(*k != c.category, egui::Button::new(k)).clicked() {
+                                move_cat = Some(k.clone());
+                                ui.close();
+                            }
+                        }
+                        if !cat_list.is_empty() {
+                            ui.separator();
+                        }
+                        if ui.button("New category…").clicked() {
+                            new_cat = true;
+                            ui.close();
+                        }
+                        if ui.add_enabled(!c.category.is_empty(), egui::Button::new("No category")).clicked() {
+                            move_cat = Some(String::new());
+                            ui.close();
+                        }
+                    });
                     if !decks.is_empty() {
-                        ui.separator();
                         ui.menu_button("Move to deck", |ui| {
                             for d in &decks {
                                 if ui.button(d).clicked() {
@@ -1821,9 +2103,16 @@ impl App {
         if let Some((i, m)) = clicked {
             let id = cards[i].id.clone();
             if m.shift {
-                let a = self.anchor.unwrap_or(i);
-                let (lo, hi) = (a.min(i), a.max(i));
-                self.selected = cards[lo..=hi].iter().map(|c| c.id.clone()).collect();
+                // the range as shown on screen (sorted, grouped)
+                let pa = self.anchor.and_then(|a| vis.iter().position(|(x, _)| *x == a));
+                let pb = vis.iter().position(|(x, _)| *x == i);
+                match (pa, pb) {
+                    (Some(a), Some(b)) => self.selected = vis[a.min(b)..=a.max(b)].iter().map(|(x, _)| cards[*x].id.clone()).collect(),
+                    _ => {
+                        self.selected = vec![id.clone()];
+                        self.anchor = Some(i);
+                    }
+                }
                 self.current = Some(id);
             } else if m.command {
                 if let Some(p) = self.selected.iter().position(|s| *s == id) {
@@ -1852,29 +2141,136 @@ impl App {
         }
         if let Some(dragged) = self.drag_row.clone() {
             let (pos, released) = ui.ctx().input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
-            // where it would land: before the row under the pointer
-            let target = pos.and_then(|p| row_rects.iter().find(|(_, r)| p.y < r.center().y).map(|(id, r)| (id.clone(), r.top())).or_else(|| row_rects.last().map(|(_, r)| (String::new(), r.bottom()))));
-            if let Some((_, y)) = &target {
-                if let Some((_, first)) = row_rects.first() {
-                    let line = egui::Rect::from_min_max(egui::pos2(first.left(), *y - 1.0), egui::pos2(first.right(), *y + 1.0));
-                    ui.painter().rect_filled(line, 1.0, ui.visuals().hyperlink_color);
+            // where it lands: (category, place) where place is "before id", "after id" or keep the order
+            enum Place {
+                Before(String),
+                After(String),
+                Keep,
+            }
+            let mut mark: Option<egui::Rect> = None;
+            let target: Option<(String, Place)> = pos.and_then(|p| {
+                let k = row_rects.iter().position(|(_, _, r)| p.y < r.center().y);
+                let line = |y: f32| {
+                    let (_, _, f) = &row_rects[0];
+                    egui::Rect::from_min_max(egui::pos2(f.left(), y - 1.0), egui::pos2(f.right(), y + 1.0))
+                };
+                let after = |j: usize, mark: &mut Option<egui::Rect>| -> (String, Place) {
+                    let (id, cat, r) = &row_rects[j];
+                    if id.is_empty() {
+                        // an empty or folded category: drop into it
+                        *mark = Some(r.shrink(1.0));
+                        (cat.clone(), Place::Keep)
+                    } else {
+                        *mark = Some(line(r.bottom()));
+                        (cat.clone(), Place::After(id.clone()))
+                    }
+                };
+                match k {
+                    None => (!row_rects.is_empty()).then(|| after(row_rects.len() - 1, &mut mark)),
+                    Some(k) => {
+                        let (id, cat, r) = &row_rects[k];
+                        if !id.is_empty() {
+                            mark = Some(line(r.top()));
+                            Some((cat.clone(), Place::Before(id.clone())))
+                        } else if k > 0 {
+                            Some(after(k - 1, &mut mark))
+                        } else {
+                            // above the first header: top of the first category
+                            mark = Some(line(r.bottom()));
+                            match row_rects.get(1) {
+                                Some((nid, ncat, _)) if !nid.is_empty() && ncat == cat => Some((cat.clone(), Place::Before(nid.clone()))),
+                                _ => Some((cat.clone(), Place::Keep)),
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(m) = mark {
+                if m.height() > 4.0 {
+                    ui.painter().rect_stroke(m, 3.0, egui::Stroke::new(2.0, ui.visuals().hyperlink_color), egui::StrokeKind::Inside);
+                } else {
+                    ui.painter().rect_filled(m, 1.0, ui.visuals().hyperlink_color);
                 }
             }
             if released {
                 self.drag_row = None;
-                if let Some((before, _)) = target {
-                    if before != dragged {
-                        if let Some(from) = self.idx(&dragged) {
-                            let card = self.project.cards.remove(from);
-                            let to = if before.is_empty() { self.project.cards.len() } else { self.idx(&before).unwrap_or(self.project.cards.len()) };
-                            self.project.cards.insert(to, card);
-                            self.changed();
+                if let Some((cat, place)) = target {
+                    // the selected cards move together when the dragged one is part of the selection
+                    let group: Vec<String> = if self.selected.contains(&dragged) { self.project.cards.iter().filter(|c| self.selected.contains(&c.id)).map(|c| c.id.clone()).collect() } else { vec![dragged.clone()] };
+                    let place = match place {
+                        Place::Before(x) | Place::After(x) if group.contains(&x) => Place::Keep,
+                        _ if self.list_sort.is_some() => Place::Keep,
+                        p => p,
+                    };
+                    let recat = grouped && self.project.cards.iter().any(|c| group.contains(&c.id) && c.category != cat);
+                    if recat {
+                        self.keep_category_order();
+                        for c in self.project.cards.iter_mut() {
+                            if group.contains(&c.id) {
+                                c.category = cat.clone();
+                            }
                         }
+                    }
+                    let moved = !matches!(place, Place::Keep);
+                    if moved {
+                        let taken: Vec<Card> = self.project.cards.iter().filter(|c| group.contains(&c.id)).cloned().collect();
+                        self.project.cards.retain(|c| !group.contains(&c.id));
+                        let at = match &place {
+                            Place::Before(x) => self.idx(x),
+                            Place::After(x) => self.idx(x).map(|p| p + 1),
+                            Place::Keep => None,
+                        }
+                        .unwrap_or(self.project.cards.len());
+                        for (k, c) in taken.into_iter().enumerate() {
+                            self.project.cards.insert(at + k, c);
+                        }
+                    }
+                    if recat || moved {
+                        self.anchor = self.idx(&dragged);
+                        self.changed();
                     }
                 }
             } else {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
+        }
+        // ---- category actions
+        if let Some(done) = rename_done {
+            rename = None;
+            if let Some((old, new)) = done {
+                self.rename_category(&old, &new);
+            }
+        }
+        self.cat_rename = rename;
+        if let Some((cat, act)) = head_action {
+            match act {
+                "toggle" => self.toggle_category(&cat),
+                "rename" => {
+                    // the first click of the double-click folded it: undo that
+                    if ui.ctx().input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
+                        self.toggle_category(&cat);
+                    }
+                    self.cat_rename = Some((cat.clone(), cat, false));
+                }
+                "up" => self.move_category(&cat, -1),
+                "down" => self.move_category(&cat, 1),
+                "new" => {
+                    self.new_category();
+                }
+                "fold" => self.fold_all(true),
+                "unfold" => self.fold_all(false),
+                "delete" => self.delete_category(&cat),
+                _ => {}
+            }
+        }
+        if let Some(cat) = move_cat {
+            let sel = self.selected.clone();
+            self.set_category(&sel, &cat);
+        }
+        if new_cat {
+            let name = self.new_category();
+            let sel = self.selected.clone();
+            self.set_category(&sel, &name);
         }
         if let Some((i, n)) = copies_edit {
             self.project.cards[i].copies = n;
@@ -1932,13 +2328,13 @@ impl App {
                 if down {
                     self.move_card(1);
                 }
-            } else if (up || down) && !rows.is_empty() {
-                let pos = self.current.as_ref().and_then(|id| rows.iter().position(|(i, _)| cards[*i].id == *id));
+            } else if (up || down) && !vis.is_empty() {
+                let pos = self.current.as_ref().and_then(|id| vis.iter().position(|(i, _)| cards[*i].id == *id));
                 let next = match pos {
                     None => 0,
-                    Some(p) => (p as i64 + ndown as i64 - nup as i64).clamp(0, rows.len() as i64 - 1) as usize,
+                    Some(p) => (p as i64 + ndown as i64 - nup as i64).clamp(0, vis.len() as i64 - 1) as usize,
                 };
-                let id = cards[rows[next].0].id.clone();
+                let id = cards[vis[next].0].id.clone();
                 self.select(&id);
                 self.drag_crop = None;
             }

@@ -146,6 +146,28 @@ fn many_selected(app: &mut App, ui: &mut Ui) {
                         }
                     });
                 }
+                let cats = app.category_order();
+                ui.menu_button("Move to category ⏷", |ui| {
+                    let ids = app.selected.clone();
+                    for k in &cats {
+                        if ui.button(k).clicked() {
+                            app.set_category(&ids, k);
+                            ui.close();
+                        }
+                    }
+                    if !cats.is_empty() {
+                        ui.separator();
+                    }
+                    if ui.button("New category…").clicked() {
+                        let name = app.new_category();
+                        app.set_category(&ids, &name);
+                        ui.close();
+                    }
+                    if ui.button("No category").clicked() {
+                        app.set_category(&ids, "");
+                        ui.close();
+                    }
+                });
                 let decks = app.deck_names();
                 if !decks.is_empty() {
                     ui.menu_button("Move to deck ⏷", |ui| {

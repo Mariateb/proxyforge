@@ -484,3 +484,31 @@ mod tests {
         assert!(!matches(&l[1], "old", "Theme Deck"));
     }
 }
+
+#[cfg(test)]
+mod category_tests {
+    use crate::scryfall::{category_name, parse_decklist, parse_tokens};
+
+    #[test]
+    fn section_titles() {
+        assert_eq!(category_name("Ramp (cheap ones):"), "Ramp");
+        assert_eq!(category_name("Deck:"), "");
+        assert_eq!(category_name("Tokens included:"), "Tokens");
+        assert_eq!(category_name("commander:"), "Commander");
+        let t = "Commander:\n1 Kibo, Uktabi Prince\n\nMonkeys and Apes:\n1 Kird Ape\n\nDeck:\n1 Sol Ring\n\nTokens:\n2 Ape [pow=1]\n";
+        let e = parse_decklist(t);
+        let cats: Vec<&str> = e.iter().map(|x| x.category.as_str()).collect();
+        assert_eq!(cats, ["Commander", "Monkeys and Apes", ""]);
+        assert_eq!(parse_tokens(t)[0].category, "Tokens");
+    }
+
+    #[test]
+    fn export_keeps_categories() {
+        let mk = |name: &str, cat: &str| crate::model::Card { name: name.into(), original_name: name.into(), category: cat.into(), copies: 1, ..Default::default() };
+        let cards = vec![mk("Sol Ring", ""), mk("Kird Ape", "Monkeys"), mk("Tree Monkey", "Monkeys"), mk("Abrade", "Removal")];
+        let t = crate::tools::decklist_text(&cards, false, false);
+        assert_eq!(t, "1 Sol Ring\n\nMonkeys:\n1 Kird Ape\n1 Tree Monkey\n\nRemoval:\n1 Abrade\n");
+        let e = parse_decklist(&t);
+        assert_eq!(e.iter().map(|x| x.category.as_str()).collect::<Vec<_>>(), ["", "Monkeys", "Monkeys", "Removal"]);
+    }
+}

@@ -564,18 +564,40 @@ pub fn open_decklist(app: &mut App) {
 }
 
 pub fn decklist_text(cards: &[Card], proxies: bool, tokens: bool) -> String {
-    let mut main: Vec<(String, i64)> = vec![];
+    // card list categories become the list's section titles (and come back on import)
+    let mut groups: Vec<(String, Vec<(String, i64)>)> = vec![(String::new(), vec![])];
     let mut toks: Vec<(String, i64)> = vec![];
     for c in cards.iter().filter(|c| !c.back_only && c.copies > 0) {
         let real = if c.original_name.trim().is_empty() { c.name.trim().to_string() } else { c.original_name.trim().to_string() };
         let line = if proxies && !c.name.trim().is_empty() && c.name.trim() != real { format!("{real} = {}", c.name.trim()) } else { real };
-        let list = if c.is_token() { &mut toks } else { &mut main };
+        let list = if c.is_token() {
+            &mut toks
+        } else {
+            let cat = c.category.trim().to_string();
+            let k = match groups.iter().position(|g| g.0 == cat) {
+                Some(k) => k,
+                None => {
+                    groups.push((cat, vec![]));
+                    groups.len() - 1
+                }
+            };
+            &mut groups[k].1
+        };
         match list.iter_mut().find(|(l, _)| *l == line) {
             Some(e) => e.1 += c.copies,
             None => list.push((line, c.copies)),
         }
     }
-    let mut out: String = main.iter().map(|(l, n)| format!("{n} {l}\n")).collect();
+    let mut out = String::new();
+    for (cat, list) in groups.iter().filter(|g| !g.1.is_empty()) {
+        if !cat.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out += &format!("{cat}:\n");
+        }
+        out += &list.iter().map(|(l, n)| format!("{n} {l}\n")).collect::<String>();
+    }
     if tokens && !toks.is_empty() {
         out += "\nTokens:\n";
         out += &toks.iter().map(|(l, n)| format!("{n} {l}\n")).collect::<String>();

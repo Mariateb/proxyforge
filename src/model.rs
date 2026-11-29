@@ -123,6 +123,8 @@ pub struct Card {
     pub transform_icon: String,
     /// Which deck of the project the card belongs to ("" = no deck).
     pub deck: String,
+    /// Group in the card list ("" = none). Imported decklists fill it from their section titles.
+    pub category: String,
     /// Alternate frame art for the Normal look ("" = standard): praetor, snow, classic, paradox.
     pub skin: String,
     /// Art adjustments, -1..1 (0 = unchanged).
@@ -190,6 +192,7 @@ impl Default for Card {
             inverted: false,
             transform_icon: String::new(),
             deck: String::new(),
+            category: String::new(),
             skin: String::new(),
             art_brightness: 0.0,
             art_contrast: 0.0,
@@ -238,7 +241,9 @@ impl Card {
         c.notes.clear();
         c.copies = 0;
         c.deck.clear();
-        let json = serde_json::to_string(&c).unwrap_or_default();
+        c.category.clear();
+        // fields added later are left out when empty, so cards printed before stay "unchanged"
+        let json = serde_json::to_string(&c).unwrap_or_default().replace(",\"category\":\"\"", "");
         // FNV-1a, 64 bit
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in json.bytes() {
@@ -285,6 +290,10 @@ pub struct ProjectSettings {
     pub sort: String,
     /// "date — n cards — file" for each PDF saved, newest last.
     pub print_log: Vec<String>,
+    /// Order of the card list's categories (also keeps empty ones).
+    pub categories: Vec<String>,
+    /// Categories folded shut in the card list.
+    pub collapsed: Vec<String>,
     /// Sheet background (hex), e.g. black so a slightly off cut doesn't show white.
     pub page_color: String,
     /// Cut mark color (hex).
@@ -315,6 +324,8 @@ impl Default for ProjectSettings {
             bleed_style: "stretch".into(),
             sort: String::new(),
             print_log: Vec::new(),
+            categories: Vec::new(),
+            collapsed: Vec::new(),
             page_color: "#FFFFFF".into(),
             cut_color: "#000000".into(),
         }

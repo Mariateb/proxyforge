@@ -214,6 +214,14 @@ Pack project into a .zip (File menu)
    • Click a column title to sort by it (click again to reverse, a third time to go back).
    • Drag a row to move the card. Change copies right in the list.
    • 🕘 lists the cards you looked at last.
+
+Categories
+   • Right-click cards > Move to category > New category… to group them (or Ctrl+K > New category).
+   • Click a category's title to fold or unfold it; double-click it (or right-click > Rename…) to rename it.
+   • Drag cards onto a category to move them there. Right-click a title to move it up or down, fold or
+     unfold all, or remove it (its cards stay, without a category).
+   • Imported decklists are grouped by their section titles (\"Ramp:\", \"Monkeys and Apes:\"…).
+     Export > Decklist writes the categories back as section titles.
    • With several cards selected, the right side shows what you can change on all of them at once.
 
 While typing

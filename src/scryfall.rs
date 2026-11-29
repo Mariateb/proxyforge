@@ -139,6 +139,8 @@ pub struct DeckEntry {
     pub line: usize,
     /// listed under a "Commander:" line
     pub commander: bool,
+    /// the section title it was listed under ("" for none or a plain "Deck:")
+    pub category: String,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +150,7 @@ pub struct TokenEntry {
     pub filters: String,
     pub proxy: String,
     pub line: usize,
+    pub category: String,
 }
 
 const HEADERS: [&str; 5] = ["deck", "sideboard", "commander", "maybeboard", "companion"];
@@ -161,10 +164,32 @@ fn split_proxy(raw: &str) -> (String, String) {
     }
 }
 
-/// Walk the list; `f(line, proxy, in_tokens, lineno, in_commander)` for each content line.
-fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize, bool)) {
+/// A section title as a card list category: "Ramp (cheap ones):" -> "Ramp",
+/// plain titles like "Deck" or "Mainboard" -> "".
+pub fn category_name(title: &str) -> String {
+    let mut t = title.trim().trim_end_matches(':').trim().to_string();
+    // drop a trailing "(explanation)"
+    if t.ends_with(')') {
+        if let Some(p) = t.rfind('(') {
+            if p > 0 {
+                t = t[..p].trim().to_string();
+            }
+        }
+    }
+    let low = t.to_lowercase();
+    match low.as_str() {
+        "deck" | "main" | "mainboard" | "main deck" | "maindeck" | "cards" | "decklist" => String::new(),
+        "commander" | "commanders" => "Commander".into(),
+        "tokens" | "token" | "tokens included" => "Tokens".into(),
+        _ => t,
+    }
+}
+
+/// Walk the list; `f(line, proxy, in_tokens, lineno, in_commander, category)` for each content line.
+fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize, bool, &str)) {
     let mut in_tokens = false;
     let mut in_commander = false;
+    let mut category = String::new();
     for (n, raw) in text.lines().enumerate() {
         let (line, proxy) = split_proxy(raw);
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -174,9 +199,10 @@ fn walk(text: &str, mut f: impl FnMut(&str, &str, bool, usize, bool)) {
         if line.ends_with(':') || HEADERS.contains(&head.as_str()) || head == "tokens" || head == "token" {
             in_tokens = head == "tokens" || head == "token";
             in_commander = head == "commander" || head == "commanders";
+            category = category_name(&line);
             continue;
         }
-        f(&line, &proxy, in_tokens, n, in_commander);
+        f(&line, &proxy, in_tokens, n, in_commander, &category);
     }
 }
 
@@ -202,7 +228,7 @@ fn leading_qty(line: &str) -> (Option<i64>, &str) {
 
 pub fn parse_decklist(text: &str) -> Vec<DeckEntry> {
     let mut out = vec![];
-    walk(text, |line, proxy, in_tokens, n, commander| {
+    walk(text, |line, proxy, in_tokens, n, commander, category| {
         if in_tokens {
             return;
         }
@@ -228,14 +254,14 @@ pub fn parse_decklist(text: &str) -> Vec<DeckEntry> {
         if name.is_empty() {
             return;
         }
-        out.push(DeckEntry { qty: qty.unwrap_or(1), name, set, number, proxy: proxy.to_string(), line: n, commander });
+        out.push(DeckEntry { qty: qty.unwrap_or(1), name, set, number, proxy: proxy.to_string(), line: n, commander, category: category.to_string() });
     });
     out
 }
 
 pub fn parse_tokens(text: &str) -> Vec<TokenEntry> {
     let mut out = vec![];
-    walk(text, |line, proxy, in_tokens, n, _| {
+    walk(text, |line, proxy, in_tokens, n, _, category| {
         if !in_tokens {
             return;
         }
@@ -254,7 +280,7 @@ pub fn parse_tokens(text: &str) -> Vec<TokenEntry> {
         }
         rest.push_str(cur);
         let (qty, name) = leading_qty(rest.trim());
-        out.push(TokenEntry { qty: qty.unwrap_or(1), name: name.trim().to_string(), filters: filters.join(" ").trim().to_string(), proxy: proxy.to_string(), line: n });
+        out.push(TokenEntry { qty: qty.unwrap_or(1), name: name.trim().to_string(), filters: filters.join(" ").trim().to_string(), proxy: proxy.to_string(), line: n, category: category.to_string() });
     });
     out
 }

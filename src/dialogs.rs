@@ -590,20 +590,22 @@ pub struct DeckDlg {
     deck: String,
     /// where the list came from, shown as the window's subtitle
     source: String,
+    /// section titles of the list become categories of the card list
+    cats: bool,
 }
 
 pub fn open_decklist(app: &mut App) {
     if app.dialogs.decklist.is_none() {
-        app.dialogs.decklist = Some(DeckDlg { text: String::new(), lang: 0, dl: true, real: false, deck: String::new(), source: String::new() });
+        app.dialogs.decklist = Some(DeckDlg { text: String::new(), lang: 0, dl: true, real: false, deck: String::new(), source: String::new(), cats: true });
     }
 }
 
 /// Open the decklist window already filled in (used by the precon browser).
 pub fn open_decklist_with(app: &mut App, text: String, deck: String, source: String) {
-    app.dialogs.decklist = Some(DeckDlg { text, lang: 0, dl: true, real: false, deck, source });
+    app.dialogs.decklist = Some(DeckDlg { text, lang: 0, dl: true, real: false, deck, source, cats: true });
 }
 
-fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, deck: &str) -> bool {
+fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, deck: &str, cats: bool) -> bool {
     let entries = scryfall::parse_decklist(text);
     let tokens = scryfall::parse_tokens(text);
     if entries.is_empty() && tokens.is_empty() {
@@ -614,6 +616,7 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, d
     let lang = lang.to_string();
     let deck = deck.trim().to_string();
     let total = entries.len() + tokens.len();
+    let cats = cats;
     spawn(app, &format!("Importing {total} cards from Scryfall…"), total, move |done| {
         let (found, mut missing) = if entries.is_empty() {
             (vec![], vec![])
@@ -623,16 +626,16 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, d
                 Err(e) => return JobResult::Exported(Err(e)),
             }
         };
-        let mut todo: Vec<(i64, Value, String, usize, bool)> = found.into_iter().map(|(k, sc)| (entries[k].qty, sc, entries[k].proxy.clone(), entries[k].line, entries[k].commander)).collect();
+        let mut todo: Vec<(i64, Value, String, usize, bool, String)> = found.into_iter().map(|(k, sc)| (entries[k].qty, sc, entries[k].proxy.clone(), entries[k].line, entries[k].commander, entries[k].category.clone())).collect();
         for t in &tokens {
             match scryfall::find_token(&t.name, &t.filters) {
-                Ok(Some(sc)) => todo.push((t.qty, sc, t.proxy.clone(), t.line, false)),
+                Ok(Some(sc)) => todo.push((t.qty, sc, t.proxy.clone(), t.line, false, t.category.clone())),
                 _ => missing.push(format!("{} (token)", t.name)),
             }
         }
         todo.sort_by_key(|t| t.3);
         let mut cards: Vec<Card> = vec![];
-        for (qty, sc, proxy, _, commander) in todo {
+        for (qty, sc, proxy, _, commander, category) in todo {
             let first = cards.len();
             done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let loc = if lang != "en" { scryfall::localized(&sc, &lang) } else { None };
@@ -642,6 +645,9 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, d
                 card.copies = qty;
                 card.full_image = real;
                 card.commander = commander && fi == 0;
+                if cats {
+                    card.category = category.clone();
+                }
                 if !deck.is_empty() {
                     card.deck = deck.clone();
                 }
@@ -711,6 +717,8 @@ fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
             ui.add(egui::TextEdit::singleline(&mut d.deck).desired_width(220.0).hint_text(app.deck.clone().unwrap_or_else(|| "(no deck)".into())))
                 .on_hover_text("A deck of this project. Type a new name to make a new deck; leave empty for the deck shown now.");
         });
+        ui.checkbox(&mut d.cats, "Group the cards by the list's section titles")
+            .on_hover_text("A line like \"Ramp:\" or \"Monkeys and Apes:\" becomes a category of the card list, with the cards under it.");
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("📂 Load from file…").clicked() {
@@ -724,7 +732,7 @@ fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if primary(ui, "Import", n_lines > 0) {
                     let (t, l, dl) = (d.text.clone(), scryfall::LANGS[d.lang].1, d.dl || d.real);
-                    if start_decklist(app, &t, l, dl, d.real, &d.deck) {
+                    if start_decklist(app, &t, l, dl, d.real, &d.deck, d.cats) {
                         close = true;
                     }
                 }
@@ -2123,7 +2131,7 @@ pub fn lookup_flavor(app: &mut App) {
             let names: Vec<scryfall::DeckEntry> = cards
                 .iter()
                 .filter(|c| c.scryfall_id.is_empty() && !c.original_name.is_empty())
-                .map(|c| scryfall::DeckEntry { qty: 1, name: c.original_name.clone(), set: String::new(), number: String::new(), proxy: String::new(), line: 0, commander: false })
+                .map(|c| scryfall::DeckEntry { qty: 1, name: c.original_name.clone(), set: String::new(), number: String::new(), proxy: String::new(), line: 0, commander: false, category: String::new() })
                 .collect();
             let mut by_name = HashMap::new();
             if !names.is_empty() {
