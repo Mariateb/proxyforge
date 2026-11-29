@@ -42,6 +42,16 @@ Other imports (Import menu)
    • Art from a folder: matches image file names to card names.
    • Cards from another project, or from a CSV/TSV spreadsheet.
 
+Real card pictures
+   Cards you don't need to customize (basic lands, staples) can use the official card picture,
+   printed as it is: choose \"Real card picture\" in Search Scryfall or Import decklist.
+   Your own ready-made images (MPCFill, print-shop files) work too: Art tab > A whole card,
+   and tick \"has a print bleed edge\" if the file has one.
+
+Choosing a printing
+   Art tab > Printings… (or right-click a card) shows every printing of the real card.
+   Pick one to use its art (or its whole picture).
+
 The list on the left can be searched, and filtered by progress and by card type.",
     ),
     (
@@ -121,6 +131,9 @@ Print at 100 % / \"actual size\". \"Fit to page\" makes the cards too small.
 
 Settings
    • Bleed: extends each card's edge a little, so a slightly off cut still looks clean.
+     Stretch, Mirror (best on borderless art) or Black.
+   • Card order: as in the list, or by type, color, mana value, name, real name or rarity
+     (the commander goes first and tokens last).
    • Gap between cards: space to cut between cards.
    • Cut marks: lines from the page edge to each card edge, plus a small cross where four cards meet.
    • Sheet background: the color around the cards and in their rounded corners.
@@ -177,6 +190,10 @@ Set symbol maker (Card menu, or Details > Make a set symbol)
 
 Deck stats (View menu)
    Mana curve, colors, card types and how far along your proxies are.
+
+Commander checks (in Deck stats)
+   Right-click your commander > Set as commander (👑). Deck stats then checks: 100 cards,
+   one copy of each card, color identity, and how many Game Changers (for the brackets).
 
 Export decklist (File menu)
    Real names for Moxfield or Archidekt, or with your proxy names to import back into ProxyForge.

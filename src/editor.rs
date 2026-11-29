@@ -72,6 +72,7 @@ enum Action {
     ApplyPreset(String),
     DeletePreset(String),
     SymbolMaker,
+    Prints,
 }
 
 /// What the "Back side" section needs to know about the other cards.
@@ -240,10 +241,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     };
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        for (t, label) in [(Tab::Card, "Card"), (Tab::Art, "Art"), (Tab::Details, "Details")] {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (t, label) in [(Tab::Card, "✏  Card"), (Tab::Art, "🖼  Art"), (Tab::Details, "⚙  Details")] {
             let sel = app.tab == t;
-            let txt = RichText::new(label).size(15.0);
-            if ui.add(egui::Button::selectable(sel, if sel { txt.strong() } else { txt }).min_size(egui::vec2(84.0, 30.0))).clicked() {
+            let txt = RichText::new(label).size(14.5);
+            if ui.add(egui::Button::new(if sel { txt.strong() } else { txt }).selected(sel).min_size(egui::vec2(96.0, 30.0)).corner_radius(8)).clicked() {
                 app.tab = t;
             }
         }
@@ -309,6 +311,41 @@ fn label_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
 }
 
 fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>, backs: &BackInfo) {
+    if c.full_image {
+        section(ui, "Whole card picture", |ui| {
+            ui.label("This card prints its picture as it is, with no frame or text drawn by ProxyForge.");
+            ui.horizontal(|ui| {
+                if ui.button("Use a custom frame instead").clicked() {
+                    c.full_image = false;
+                }
+                ui.label(RichText::new("Picture options are in the Art tab.").weak().small());
+            });
+        });
+        section(ui, "Card", |ui| {
+            field(ui, "Name (for the list and your decklist)", |ui| {
+                line(ui, &mut c.name);
+            });
+            ui.add_space(6.0);
+            field(ui, "Real card name", |ui| {
+                line(ui, &mut c.original_name);
+            });
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(egui::vec2((ui.available_width() - 150.0).max(120.0), 50.0), |ui| {
+                    field(ui, "Mana cost (for deck stats)", |ui| {
+                        let r = ui.add(TextEdit::singleline(&mut c.mana_cost).margin(egui::Margin::symmetric(6, 4)).id(Field::Mana.id()).desired_width(ui.available_width()));
+                        track(st, &r, Field::Mana);
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            field(ui, "Type line (for filters and stats)", |ui| {
+                line(ui, &mut c.type_line);
+            });
+        });
+        back_side(ui, c, actions, backs);
+        return;
+    }
     section(ui, "Card", |ui| {
         field(ui, "Proxy name", |ui| {
             line(ui, &mut c.name);
@@ -381,12 +418,16 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
         },
         |ui| {
             // look: one row of segmented buttons
+            // look: one row of equal buttons that always fits the panel
+            let looks = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")];
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let looks = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")];
-                let bw = ((ui.available_width() - 16.0) / looks.len() as f32).max(70.0);
+                // widths follow the label lengths, so "Planeswalker" gets the room it needs
+                let total = ui.available_width() - 4.0 * (looks.len() as f32 - 1.0) - 1.0;
+                let weight: f32 = looks.iter().map(|(_, t)| t.len() as f32 + 5.0).sum();
                 for (v, t) in looks {
-                    if ui.add(egui::Button::new(t).selected(c.frame == v).min_size(egui::vec2(bw, 28.0))).clicked() {
+                    let w = (total * (t.len() as f32 + 5.0) / weight).floor();
+                    if ui.add_sized([w, 28.0], egui::Button::new(t).truncate().selected(c.frame == v)).on_hover_text(t).clicked() {
                         c.frame = v.into();
                     }
                 }
@@ -448,6 +489,11 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
             });
         },
     );
+    back_side(ui, c, actions, backs);
+    card_text(ui, st, c, actions);
+}
+
+fn back_side(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, backs: &BackInfo) {
     section(ui, "Back side", |ui| {
         for (fid, label) in &backs.fronts {
             ui.horizontal(|ui| {
@@ -480,6 +526,9 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
         });
         hint(ui, "Double-faced cards and two-sided tokens: the back face prints right behind this card (print double-sided).");
     });
+}
+
+fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<Action>) {
     if c.is_planeswalker() {
         section(ui, "Abilities", |ui| {
             symbol_bar(ui, actions);
@@ -545,7 +594,7 @@ fn art_info(app: &mut App, c: &Card, exists: bool) -> String {
         return "Unreadable image".into();
     };
     let (_, _, bw, bh) = render::art_box(c);
-    let crop = c.crop.unwrap_or_else(|| render::default_crop(w as f32, h as f32, bw, bh));
+    let crop = c.crop.unwrap_or_else(|| render::card_default_crop(c, w as f32, h as f32, bw, bh));
     let eff = w as f32 * crop.w;
     let dpi = eff / (bw / BASE_W * 63.0 / 25.4);
     let warn = if dpi < 200.0 { "  ⚠ low resolution for print" } else { "" };
@@ -553,16 +602,27 @@ fn art_info(app: &mut App, c: &Card, exists: bool) -> String {
 }
 
 fn art_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, exists: bool, info: &str) {
+    section(ui, "What the picture is", |ui| {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut c.full_image, false, "Art for the frame").on_hover_text("ProxyForge draws the frame, name and text around it");
+            ui.radio_value(&mut c.full_image, true, "A whole card").on_hover_text("A real card scan or a ready-made proxy: printed as it is");
+        });
+        if c.full_image {
+            ui.checkbox(&mut c.image_bleed, "The picture has a print bleed edge (MPCFill and print-shop files)").on_hover_text("Trims the 1/8\" extra border so the card prints at the right size");
+            hint(ui, "Real card pictures come from \"Download original art\" below, or from Search Scryfall / Import decklist with \"Real card picture\" chosen.");
+        }
+    });
     section(ui, "Image", |ui| {
+        let bw = ((ui.available_width() - 12.0) / 3.0).floor();
         egui::Grid::new("artbtns").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
-            let b = |ui: &mut Ui, t: &str, tip: &str| ui.add(egui::Button::new(t).min_size(egui::vec2(150.0, 28.0))).on_hover_text(tip).clicked();
+            let b = |ui: &mut Ui, t: &str, tip: &str| ui.add(egui::Button::new(t).truncate().min_size(egui::vec2(bw, 28.0))).on_hover_text(tip).clicked();
             if b(ui, "Load image…", "Pick an image file") {
                 actions.push(Action::LoadArt);
             }
             if b(ui, "Paste", "Paste an image you copied") {
                 actions.push(Action::PasteArt);
             }
-            if b(ui, "Download original art", "The real card's art, from Scryfall") {
+            if b(ui, if c.full_image { "Download card" } else { "Download art" }, if c.full_image { "The official card picture, from Scryfall" } else { "The real card's art, from Scryfall" }) {
                 actions.push(Action::DownloadArt);
             }
             ui.end_row();
@@ -576,6 +636,10 @@ fn art_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, exists: bool, i
                 actions.push(Action::RemoveArt);
             }
             ui.end_row();
+            if b(ui, "🖼 Printings…", "See every printing of the real card and pick its art") {
+                actions.push(Action::Prints);
+            }
+            ui.end_row();
         });
         ui.add_space(6.0);
         grid(ui, "artinfo", |ui| {
@@ -587,7 +651,7 @@ fn art_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, exists: bool, i
             ui.label(RichText::new(info).weak());
             ui.end_row();
             ui.label("Artist");
-            line(ui, &mut c.artist);
+            ui.add(TextEdit::singleline(&mut c.artist).margin(egui::Margin::symmetric(6, 4)).desired_width(ui.available_width() - 4.0));
             ui.end_row();
         });
     });
@@ -596,11 +660,7 @@ fn art_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, exists: bool, i
         "Adjust the art",
         |_| {},
         |ui| {
-            if ui.small_button("Reset").clicked() {
-                c.art_brightness = 0.0;
-                c.art_contrast = 0.0;
-                c.art_saturation = 0.0;
-            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 230.0).clamp(120.0, 320.0);
             grid(ui, "adj", |ui| {
                 for (label, v) in [("Brightness", &mut c.art_brightness), ("Contrast", &mut c.art_contrast), ("Saturation", &mut c.art_saturation)] {
                     ui.label(label);
@@ -611,6 +671,13 @@ fn art_tab(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, exists: bool, i
                     ui.end_row();
                 }
             });
+            if c.art_brightness != 0.0 || c.art_contrast != 0.0 || c.art_saturation != 0.0 {
+                if ui.small_button("Reset adjustments").clicked() {
+                    c.art_brightness = 0.0;
+                    c.art_contrast = 0.0;
+                    c.art_saturation = 0.0;
+                }
+            }
             hint(ui, "Darken busy art so borderless text stays readable, or brighten dark scans. The original image file isn't changed.");
         },
     );
@@ -894,6 +961,7 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str, a: Action) {
         Action::ApplyPreset(n) => crate::tools::apply_preset_to_selection(app, &n),
         Action::DeletePreset(n) => crate::tools::delete_preset(app, &n),
         Action::SymbolMaker => crate::tools::open_symbol(app),
+        Action::Prints => crate::tools::open_prints(app, id),
         Action::Goto(g) => {
             if app.idx(&g).is_some() {
                 app.select(&g);
@@ -932,7 +1000,7 @@ pub fn preview_interaction(app: &mut App, ui: &mut Ui, i: usize, rect: egui::Rec
     let has_art = !c.art_path.is_empty();
     let path = app.project.resolve(&c.art_path);
     let dims = if has_art { app.editor.dims(&path) } else { None };
-    let crop = dims.map(|(iw, ih)| c.crop.unwrap_or_else(|| render::default_crop(iw as f32, ih as f32, w, h)));
+    let crop = dims.map(|(iw, ih)| c.crop.unwrap_or_else(|| render::card_default_crop(c, iw as f32, ih as f32, w, h)));
     let pos = resp.interact_pointer_pos().or(resp.hover_pos());
     let over = pos.map(|p| art.contains(p)).unwrap_or(false);
 

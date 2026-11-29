@@ -15,9 +15,10 @@ then print them on sheets ready to cut.
   transform icons, big mana symbol. Any color, two-color frames and custom hex colors.
 - Double-faced cards: put any card on the back of another; two-faced Scryfall cards are linked
   automatically, and tokens can be made two-sided in one click.
-- Print-ready PDF with cards at exactly 63 × 88 mm and a live preview: bleed, gaps, cut marks,
+- Print-ready PDF with cards at exactly 63 × 88 mm and a live preview: bleed (stretched, mirrored or black), gaps, cut marks, card order,
   sheet background color, back faces and card backs for double-sided printing, printer calibration.
-- Several decks per project, deck stats, decklist export, rename from a list, duplicate warnings.
+- Real card pictures (Scryfall or your own MPCFill files) next to custom proxies, and a print picker.
+- Several decks per project, deck stats with Commander checks, decklist export, rename from a list, duplicate warnings.
 - Card presets, showcase frames, text colors, art adjustments, a set symbol maker.
 - Pack a project with all its pictures into one .zip to share it.
 - Updates itself: when a new version is out, click **Update now**.

@@ -41,6 +41,12 @@ fn texture(ctx: &egui::Context, name: &str, img: &gfx::Img) -> TextureHandle {
     ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
 }
 
+/// The main action of a window: filled with the accent color.
+pub fn primary(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let accent = ui.visuals().hyperlink_color;
+    ui.add_enabled(enabled, egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(accent).min_size(Vec2::new(96.0, 30.0))).clicked()
+}
+
 fn window<'a>(ctx: &egui::Context, title: &'a str) -> egui::Window<'a> {
     egui::Window::new(title).collapsible(false).pivot(Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
 }
@@ -137,7 +143,7 @@ pub fn open_crop_for(app: &mut App, id: &str) {
     let k = (1000.0 / iw).min(680.0 / ih);
     let (dw, dh) = ((iw * k).max(1.0), (ih * k).max(1.0));
     let (_, _, bw, bh) = render::art_box(&c);
-    let cr = c.crop.map(|cr| render::fit_crop(cr, iw, ih, bw, bh)).unwrap_or_else(|| render::default_crop(iw, ih, bw, bh));
+    let cr = c.crop.map(|cr| render::fit_crop(cr, iw, ih, bw, bh)).unwrap_or_else(|| render::card_default_crop(&c, iw, ih, bw, bh));
     let mut d = CropDlg {
         card_id: id.into(),
         tex: texture(&ctx, "crop", &img),
@@ -233,7 +239,7 @@ fn crop_ui(app: &mut App, ctx: &egui::Context, d: &mut CropDlg) -> bool {
         ui.horizontal(|ui| {
             ui.set_width(size.x);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ok = ui.add(egui::Button::new(RichText::new("OK").strong()).min_size(Vec2::new(70.0, 26.0))).clicked();
+                let ok = primary(ui, "OK", true);
                 if ok || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(i) = app.idx(&d.card_id) {
                         app.project.cards[i].crop = Some(d.crop());
@@ -275,6 +281,8 @@ pub struct SearchDlg {
     lang: usize,
     all_prints: bool,
     dl_art: bool,
+    /// Add the real card picture instead of a custom proxy.
+    real: bool,
     results: Vec<Value>,
     page: u32,
     more: bool,
@@ -292,6 +300,7 @@ pub fn open_search(app: &mut App) {
             lang: 0,
             all_prints: false,
             dl_art: true,
+            real: false,
             results: vec![],
             page: 1,
             more: false,
@@ -349,7 +358,7 @@ pub fn thumb_result(app: &mut App, ctx: &egui::Context, id: String, r: Result<Ve
 fn import_selected(app: &mut App, d: &mut SearchDlg, replace: bool) {
     let Some(c) = d.sel.and_then(|i| d.results.get(i)).cloned() else { return };
     d.status = "Importing…".into();
-    let dl = d.dl_art;
+    let dl = d.dl_art || d.real;
     spawn(app, "Importing from Scryfall…", 0, move |_| {
         let en = scryfall::english(&c);
         JobResult::FillCard(Ok((c, Some(en))), replace, dl)
@@ -371,10 +380,13 @@ pub fn fill_result(app: &mut App, r: Result<(Value, Option<Value>), String>, rep
     if let Some(d) = app.dialogs.search.as_mut() {
         d.status = format!("Imported {shown}");
     }
-    let new = scryfall::to_card(&cj, en_ref, true, 0);
+    let real = app.dialogs.search.as_ref().is_some_and(|d| d.real);
+    let mut new = scryfall::to_card(&cj, en_ref, true, 0);
+    new.full_image = real;
     if !replace && scryfall::faces(en_ref.unwrap_or(&cj)).len() > 1 {
         let mut front = app.defaults(new, true);
         let mut back = app.defaults(scryfall::to_card(&cj, en_ref, true, 1), true);
+        back.full_image = real;
         front.back = back.id.clone();
         back.back_only = true;
         let (fid, bid) = (front.id.clone(), back.id.clone());
@@ -398,7 +410,7 @@ pub fn fill_result(app: &mut App, r: Result<(Value, Option<Value>), String>, rep
             if !keep.name.is_empty() && keep.name != "New Card" {
                 new.name = keep.name.clone();
             }
-            if !keep.art_path.is_empty() {
+            if !keep.art_path.is_empty() && !real {
                 new.art_path = keep.art_path.clone();
                 new.crop = keep.crop;
             }
@@ -425,8 +437,7 @@ fn search_ui(app: &mut App, ctx: &egui::Context, d: &mut SearchDlg) -> bool {
     window(ctx, "Search cards on Scryfall").open(&mut open).resizable(false).show(ctx, |ui| {
         let mut go = false;
         ui.horizontal(|ui| {
-            ui.label("Search");
-            let r = ui.add(egui::TextEdit::singleline(&mut d.q).desired_width(560.0).hint_text("card name or Scryfall query"));
+            let r = ui.add(egui::TextEdit::singleline(&mut d.q).desired_width(600.0).margin(egui::Margin::symmetric(8, 6)).hint_text("🔍  Card name or Scryfall query"));
             if d.focus {
                 r.request_focus();
                 d.focus = false;
@@ -434,33 +445,49 @@ fn search_ui(app: &mut App, ctx: &egui::Context, d: &mut SearchDlg) -> bool {
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = true;
             }
-            egui::ComboBox::from_id_salt("slang").width(150.0).selected_text(scryfall::LANGS[d.lang].0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("slang").width(140.0).selected_text(scryfall::LANGS[d.lang].0).show_ui(ui, |ui| {
                 for (k, (n, _)) in scryfall::LANGS.iter().enumerate() {
                     ui.selectable_value(&mut d.lang, k, *n);
                 }
             });
-            if ui.button("Search").clicked() {
+            if primary(ui, "Search", !d.q.trim().is_empty()) {
                 go = true;
             }
         });
-        hint(ui, "Tip: Scryfall syntax works, e.g.  t:angel c:w  •  o:\"draw a card\" cmc<=3  •  set:frc  •  !\"Sol Ring\"");
-        ui.add_space(4.0);
+        hint(ui, "Scryfall syntax works too:  t:angel c:w  \u{2022}  o:\"draw a card\" cmc<=3  \u{2022}  set:frc  \u{2022}  !\"Sol Ring\"");
+        ui.add_space(8.0);
         let mut add_new = false;
         let mut fill = false;
         let mut more = false;
-        let h = 440.0;
+        let h = 470.0;
         ui.horizontal_top(|ui| {
-            let lw = 560.0;
-            ui.allocate_ui(Vec2::new(lw, h), |ui| {
-                egui::ScrollArea::vertical().id_salt("sres").auto_shrink([false, false]).max_height(h).show(ui, |ui| {
-                    egui::Grid::new("sgrid").num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-                        ui.strong("Name");
-                        ui.strong("Set");
-                        ui.strong("Type");
+            // ---- results
+            let v = ui.visuals().clone();
+            egui::Frame::new().fill(v.extreme_bg_color).corner_radius(10).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(540.0);
+                ui.set_height(h);
+                if d.results.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        let msg = if d.status.starts_with("No cards") {
+                            "No cards found. Try another spelling or a shorter name.".to_string()
+                        } else if d.status.starts_with("Type a card") {
+                            "Results appear here.".to_string()
+                        } else {
+                            d.status.clone()
+                        };
+                        ui.label(RichText::new(msg).weak());
+                    });
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("sres").auto_shrink([false, false]).max_height(h - 40.0).show(ui, |ui| {
+                    egui::Grid::new("sgrid").num_columns(3).striped(true).spacing([12.0, 6.0]).min_col_width(40.0).show(ui, |ui| {
+                        ui.label(RichText::new("Name").small().weak());
+                        ui.label(RichText::new("Set").small().weak());
+                        ui.label(RichText::new("Type").small().weak());
                         ui.end_row();
                         for (k, c) in d.results.iter().enumerate() {
                             let name = c["printed_name"].as_str().or(c["name"].as_str()).unwrap_or("");
-                            let r = ui.add(egui::Button::selectable(d.sel == Some(k), name).truncate());
+                            let r = ui.add_sized([230.0, 22.0], egui::Button::selectable(d.sel == Some(k), name).truncate());
                             if r.clicked() {
                                 d.sel = Some(k);
                             }
@@ -468,54 +495,74 @@ fn search_ui(app: &mut App, ctx: &egui::Context, d: &mut SearchDlg) -> bool {
                                 d.sel = Some(k);
                                 add_new = true;
                             }
-                            ui.label(c["set"].as_str().unwrap_or("").to_uppercase());
-                            ui.add(egui::Label::new(c["printed_type_line"].as_str().or(c["type_line"].as_str()).unwrap_or("")).truncate());
+                            ui.label(RichText::new(c["set"].as_str().unwrap_or("").to_uppercase()).weak());
+                            ui.add(egui::Label::new(RichText::new(c["printed_type_line"].as_str().or(c["type_line"].as_str()).unwrap_or("")).weak()).truncate());
                             ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&d.status).weak().small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(d.more, egui::Button::new("More results")).clicked() {
+                            more = true;
                         }
                     });
                 });
             });
             ui.add_space(12.0);
+            // ---- picture and actions
             ui.vertical(|ui| {
-                ui.set_width(360.0);
+                ui.set_width(300.0);
                 let sel = d.sel.and_then(|i| d.results.get(i)).cloned();
-                let (tw, th) = (300.0, 418.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(360.0, th), Sense::hover());
-                if let Some(c) = &sel {
-                    let id = c["id"].as_str().unwrap_or("").to_string();
-                    match d.thumbs.get(&id) {
-                        Some(t) => {
-                            let r = Rect::from_center_size(rect.center(), Vec2::new(tw, th));
-                            ui.painter().image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        }
-                        None => {
-                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading picture…", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
-                            let url = scryfall::art_url(c, "normal", 0);
-                            if !url.is_empty() && d.pending.insert(id.clone()) {
-                                spawn(app, "", 0, move |_| JobResult::Thumb(id, scryfall::fetch_bytes(&url)));
+                let (tw, th) = (286.0, 400.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, th), Sense::hover());
+                let card_rect = Rect::from_center_size(rect.center(), Vec2::new(tw, th));
+                match &sel {
+                    Some(c) => {
+                        let id = c["id"].as_str().unwrap_or("").to_string();
+                        match d.thumbs.get(&id) {
+                            Some(t) => {
+                                ui.painter().image(t.id(), card_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            }
+                            None => {
+                                ui.painter().rect_filled(card_rect, 14.0, v.extreme_bg_color);
+                                ui.painter().text(card_rect.center(), Align2::CENTER_CENTER, "Loading picture…", egui::FontId::proportional(13.0), v.weak_text_color());
+                                let url = scryfall::art_url(c, "normal", 0);
+                                if !url.is_empty() && d.pending.insert(id.clone()) {
+                                    spawn(app, "", 0, move |_| JobResult::Thumb(id, scryfall::fetch_bytes(&url)));
+                                }
                             }
                         }
                     }
+                    None => {
+                        ui.painter().rect_filled(card_rect, 14.0, v.extreme_bg_color);
+                        ui.painter().text(card_rect.center(), Align2::CENTER_CENTER, "Pick a result to see the card", egui::FontId::proportional(13.0), v.weak_text_color());
+                    }
                 }
-                ui.checkbox(&mut d.dl_art, "Download the original art as a starting image");
-                if ui.checkbox(&mut d.all_prints, "Show every printing (for choosing the art)").changed() {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut d.real, false, "🎨 Make a proxy").on_hover_text("Your own frame, name and art");
+                    ui.selectable_value(&mut d.real, true, "🃏 Real card picture").on_hover_text("The official card image, printed as it is");
+                });
+                if !d.real {
+                    ui.checkbox(&mut d.dl_art, "Start from the original art");
+                }
+                if ui.checkbox(&mut d.all_prints, "Show every printing").on_hover_text("To choose a particular art or edition").changed() {
                     go = true;
                 }
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(sel.is_some(), egui::Button::new("Add as new card")).clicked() {
+                    if primary(ui, "Add as new card", sel.is_some()) {
                         add_new = true;
                     }
-                    if ui.add_enabled(sel.is_some() && can_replace, egui::Button::new("Fill current card")).on_hover_text("Keeps the proxy name, art and copies you already set").clicked() {
+                    if ui.add_enabled(sel.is_some() && can_replace, egui::Button::new("Fill current card").min_size(Vec2::new(0.0, 30.0))).on_hover_text("Keeps the proxy name, art and copies you already set").clicked() {
                         fill = true;
-                    }
-                    if ui.add_enabled(d.more, egui::Button::new("More results")).clicked() {
-                        more = true;
                     }
                 });
             });
         });
-        ui.separator();
-        ui.label(&d.status);
         if go {
             run_search(app, d, false);
         }
@@ -538,15 +585,16 @@ pub struct DeckDlg {
     text: String,
     lang: usize,
     dl: bool,
+    real: bool,
 }
 
 pub fn open_decklist(app: &mut App) {
     if app.dialogs.decklist.is_none() {
-        app.dialogs.decklist = Some(DeckDlg { text: String::new(), lang: 0, dl: true });
+        app.dialogs.decklist = Some(DeckDlg { text: String::new(), lang: 0, dl: true, real: false });
     }
 }
 
-fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool) -> bool {
+fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool) -> bool {
     let entries = scryfall::parse_decklist(text);
     let tokens = scryfall::parse_tokens(text);
     if entries.is_empty() && tokens.is_empty() {
@@ -582,14 +630,15 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool) -> bool {
             for fi in scryfall::faces(&sc) {
                 let mut card = scryfall::to_card(loc.as_ref().unwrap_or(&sc), Some(&sc), true, fi);
                 card.copies = qty;
+                card.full_image = real;
                 if let Some(n) = pnames.get(fi).filter(|n| !n.is_empty()) {
                     card.name = n.clone();
                 }
                 if dl {
-                    let url = scryfall::art_url(&sc, "art_crop", fi);
+                    let url = scryfall::art_url(loc.as_ref().filter(|_| real).unwrap_or(&sc), if real { "png" } else { "art_crop" }, fi);
                     if !url.is_empty() {
                         let face = if card.original_name.is_empty() { sc["name"].as_str().unwrap_or("").to_string() } else { card.original_name.clone() };
-                        let fname = format!("{} ({})", face, sc["set"].as_str().unwrap_or(""));
+                        let fname = format!("{} ({}){}", face, sc["set"].as_str().unwrap_or(""), if real { " card" } else { "" });
                         if let Ok(p) = scryfall::download(&url, &folder, &fname) {
                             card.art_path = p.to_string_lossy().into_owned();
                         }
@@ -614,11 +663,18 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool) -> bool {
 fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
     let mut open = true;
     let mut close = false;
-    window(ctx, "Import a decklist from Scryfall").open(&mut open).default_size([600.0, 600.0]).show(ctx, |ui| {
-        ui.add(egui::Label::new("Paste a decklist (one card per line, e.g. “1 Sol Ring” or “1 Sol Ring (C21) 263”). Add a proxy name after “=”, like “1 Sol Ring = Hakkero”. Put tokens under a “Tokens:” line.").wrap());
+    let n_lines = scryfall::parse_decklist(&d.text).len() + scryfall::parse_tokens(&d.text).len();
+    window(ctx, "Import a decklist from Scryfall").open(&mut open).resizable(false).default_width(620.0).show(ctx, |ui| {
+        ui.set_width(600.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut d.real, false, "🎨  Make proxies").on_hover_text("Your own frames, names and art");
+            ui.selectable_value(&mut d.real, true, "🃏  Real card pictures").on_hover_text("The official card images, printed as they are");
+        });
         ui.add_space(6.0);
-        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(18).desired_width(560.0).font(egui::TextStyle::Monospace));
+        hint(ui, "One card per line: \u{201c}1 Sol Ring\u{201d} or \u{201c}1 Sol Ring (C21) 263\u{201d}. Add a proxy name after \u{201c}=\u{201d}: \u{201c}1 Sol Ring = Hakkero\u{201d}. Tokens go under a \u{201c}Tokens:\u{201d} line.");
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(16).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).hint_text("Commander:\n1 The Locust God = Yuuma, Avaricious Beast God\n\n1 Sol Ring\n1 Rhystic Study\n10 Island\n\nTokens:\n4 Insect"));
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -628,21 +684,24 @@ fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
                     ui.selectable_value(&mut d.lang, k, *n);
                 }
             });
-            ui.checkbox(&mut d.dl, "Download original art");
+            if !d.real {
+                ui.checkbox(&mut d.dl, "Download original art");
+            }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Load from file…").clicked() {
+            if ui.button("📂 Load from file…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["txt", "dec", "dck", "csv"]).pick_file() {
                     if let Ok(t) = std::fs::read(&p) {
                         d.text = String::from_utf8_lossy(&t).into_owned();
                     }
                 }
             }
+            ui.label(RichText::new(if n_lines > 0 { format!("{n_lines} line(s) recognised") } else { String::new() }).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("Import").strong())).clicked() {
-                    let (t, l, dl) = (d.text.clone(), scryfall::LANGS[d.lang].1, d.dl);
-                    if start_decklist(app, &t, l, dl) {
+                if primary(ui, "Import", n_lines > 0) {
+                    let (t, l, dl) = (d.text.clone(), scryfall::LANGS[d.lang].1, d.dl || d.real);
+                    if start_decklist(app, &t, l, dl, d.real) {
                         close = true;
                     }
                 }
@@ -890,9 +949,28 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
                         });
                         row(ui, "Bleed", |ui| {
                             ui.add(egui::DragValue::new(&mut st.bleed_mm).range(0.0..=5.0).speed(0.05).fixed_decimals(1).suffix(" mm"));
-                            ui.label(RichText::new("extra edge, trimmed off").weak().small());
+                            ui.add_enabled_ui(st.bleed_mm > 0.0, |ui| {
+                                let cur = export::BLEED_STYLES.iter().find(|(k, _)| *k == st.bleed_style).map(|(_, n)| *n).unwrap_or("Stretch the edge");
+                                egui::ComboBox::from_id_salt("bstyle").width(130.0).selected_text(cur).show_ui(ui, |ui| {
+                                    for (k, n) in export::BLEED_STYLES {
+                                        ui.selectable_value(&mut st.bleed_style, k.to_string(), n);
+                                    }
+                                });
+                            })
+                            .response
+                            .on_hover_text("Extra edge around each card, trimmed off when cutting. Mirror looks best on borderless art.");
                         });
                         if d.pdf {
+                            row(ui, "Card order", |ui| {
+                                let cur = export::SORTS.iter().find(|(k, _)| *k == st.sort).map(|(_, n)| *n).unwrap_or("As in the card list");
+                                egui::ComboBox::from_id_salt("sort").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                                    for (k, n) in export::SORTS {
+                                        ui.selectable_value(&mut st.sort, k.to_string(), n);
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Sorting puts the commander first and tokens last");
+                            });
                             row(ui, "Gap between cards", |ui| {
                                 ui.add(egui::DragValue::new(&mut st.gap_mm).range(0.0..=10.0).speed(0.05).fixed_decimals(1).suffix(" mm"));
                             });
@@ -1304,7 +1382,7 @@ fn bulk_art_ui(app: &mut App, ctx: &egui::Context, d: &mut BulkArtDlg) -> bool {
         ui.label(RichText::new(format!("{n} card(s) will get art • {no_art} card(s) still without art • {} image(s) not matched.", d.unmatched)).weak());
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(n > 0, egui::Button::new(RichText::new("Apply").strong())).clicked() {
+                if primary(ui, "Apply", n > 0) {
                     for (c, img) in rows.iter().filter(|(c, _)| !d.skip.contains(&c.id)) {
                         let stored = app.project.import_art(img);
                         if let Some(i) = app.idx(&c.id) {
@@ -1355,6 +1433,10 @@ pub struct BulkEditDlg {
     toggles: Vec<Option<bool>>,
     as_default: bool,
     on_import: bool,
+    look: Option<String>,
+    color: Option<String>,
+    skin: Option<String>,
+    deck: Option<String>,
 }
 
 fn in_group(c: &Card, g: &str, sel: &[String]) -> bool {
@@ -1393,6 +1475,10 @@ pub fn open_bulk_edit(app: &mut App) {
         toggles: vec![None; TOGGLES.len()],
         as_default: false,
         on_import: app.project.settings.defaults_on_import,
+        look: None,
+        color: None,
+        skin: None,
+        deck: None,
     });
 }
 
@@ -1458,6 +1544,19 @@ fn apply_bulk(app: &mut App, d: &BulkEditDlg) -> bool {
         }
         if let Some(r) = &d.rarity {
             c.rarity = r.clone();
+        }
+        if let Some(v) = &d.look {
+            c.frame = v.clone();
+        }
+        if let Some(v) = &d.color {
+            c.color = v.clone();
+            c.color2.clear();
+        }
+        if let Some(v) = &d.skin {
+            c.skin = v.clone();
+        }
+        if let Some(v) = &d.deck {
+            c.deck = v.clone();
         }
         if let Some(s) = &symbol {
             c.set_symbol_path = s.clone();
@@ -1580,6 +1679,30 @@ fn bulk_edit_ui(app: &mut App, ctx: &egui::Context, d: &mut BulkEditDlg) -> bool
                     ui.label(RichText::new(format!("Example: {}", fmt_number(d, d.start, 100, "PRX"))).weak());
                 });
             });
+            section(&mut cols[1], "Frame and deck", |ui| {
+                let decks = app.deck_names();
+                egui::Grid::new("bframe").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    let looks: Vec<(String, String)> = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+                    let colors: Vec<(String, String)> = model::COLORS.iter().map(|c| (c.to_string(), format!("{c} — {}", model::color_name(c)))).collect();
+                    let skins: Vec<(String, String)> = render::SKINS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+                    let mut deck_opts: Vec<(String, String)> = decks.iter().map(|d| (d.clone(), d.clone())).collect();
+                    deck_opts.push((String::new(), "No deck".into()));
+                    for (label, val, opts, id) in [("Look", &mut d.look, looks, "blook"), ("Color", &mut d.color, colors, "bcol"), ("Frame art", &mut d.skin, skins, "bskin"), ("Deck", &mut d.deck, deck_opts, "bdeck")] {
+                        ui.label(label);
+                        let shown = match val {
+                            None => "(unchanged)".to_string(),
+                            Some(v) => opts.iter().find(|(k, _)| k == v).map(|(_, n)| n.clone()).unwrap_or_else(|| v.clone()),
+                        };
+                        egui::ComboBox::from_id_salt(id).width(150.0).selected_text(shown).show_ui(ui, |ui| {
+                            ui.selectable_value(val, None, "(unchanged)");
+                            for (k, n) in &opts {
+                                ui.selectable_value(val, Some(k.clone()), n);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
             section(&mut cols[1], "Options", |ui| {
                 egui::Grid::new("tog").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     for (k, (_, label)) in TOGGLES.iter().enumerate() {
@@ -1603,7 +1726,7 @@ fn bulk_edit_ui(app: &mut App, ctx: &egui::Context, d: &mut BulkEditDlg) -> bool
         ui.checkbox(&mut d.on_import, "…and for cards imported from Scryfall (replaces their real set code and language)");
         ui.add_space(6.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new(RichText::new("Apply").strong())).clicked() && apply_bulk(app, d) {
+            if primary(ui, "Apply", true) && apply_bulk(app, d) {
                 close = true;
             }
             if ui.button("Cancel").clicked() {
@@ -1973,7 +2096,7 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                     ui.add(egui::Label::new(body.as_str()).wrap());
                 });
                 row(ui, &mut |ui| {
-                    if ui.add(egui::Button::new("OK").min_size(Vec2::new(70.0, 26.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if primary(ui, "OK", true) || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         keep = false;
                     }
                 });
@@ -1984,7 +2107,7 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                 ui.label(format!("{msg}\n\nOpen it now?"));
                 let path = path.clone();
                 row(ui, &mut |ui| {
-                    if ui.button("Open").clicked() {
+                    if primary(ui, "Open", true) {
                         open_path(&path);
                         keep = false;
                     }
@@ -1997,7 +2120,7 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                 ui.heading("Delete cards");
                 ui.label(format!("Delete {n} cards?"));
                 row(ui, &mut |ui| {
-                    if ui.button("Delete").clicked() {
+                    if primary(ui, "Delete", true) {
                         app.delete_selected(true);
                         keep = false;
                     }
@@ -2016,7 +2139,7 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                 s += "\n\nThey are marked ⚠ in the list. Export anyway?";
                 ui.label(s);
                 row(ui, &mut |ui| {
-                    if ui.button("Export anyway").clicked() {
+                    if primary(ui, "Export anyway", true) {
                         open_export_now(app);
                         keep = false;
                     }
@@ -2030,8 +2153,11 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                 ui.label("Save your changes first?");
                 let then = then.clone();
                 row(ui, &mut |ui| {
-                    if ui.button("Cancel").clicked() {
+                    if primary(ui, "Save", true) {
                         keep = false;
+                        if app.save() {
+                            app.after(then.clone());
+                        }
                     }
                     if ui.button("Don't save").clicked() {
                         keep = false;
@@ -2039,11 +2165,8 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                         app.dirty = false;
                         app.after(then.clone());
                     }
-                    if ui.add(egui::Button::new(RichText::new("Save").strong())).clicked() {
+                    if ui.button("Cancel").clicked() {
                         keep = false;
-                        if app.save() {
-                            app.after(then.clone());
-                        }
                     }
                 });
             }
@@ -2052,11 +2175,7 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                 ui.label(format!("ProxyForge closed without saving changes (last autosave: {}).\n\nRestore those changes?", ago(auto)));
                 let (auto, project) = (auto.clone(), project.clone());
                 row(ui, &mut |ui| {
-                    if ui.button("Discard").clicked() {
-                        let _ = std::fs::remove_file(&auto);
-                        keep = false;
-                    }
-                    if ui.add(egui::Button::new(RichText::new("Restore").strong())).clicked() {
+                    if primary(ui, "Restore", true) {
                         keep = false;
                         match Project::load(&auto) {
                             Ok(mut rec) => {
@@ -2067,6 +2186,10 @@ fn confirm_ui(app: &mut App, ctx: &egui::Context) {
                             }
                             Err(e) => app.message("Recover", format!("Could not read the autosave:\n{e}")),
                         }
+                    }
+                    if ui.button("Discard").clicked() {
+                        let _ = std::fs::remove_file(&auto);
+                        keep = false;
                     }
                 });
             }

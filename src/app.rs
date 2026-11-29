@@ -738,7 +738,7 @@ impl App {
         };
         let st = &self.project.settings;
         let scale = st.export_scale.clamp(1, 6) as f32;
-        let opts = Opts { scale, corners: Corners::Transparent, bleed_px: 0, default_symbol: st.default_set_symbol, art_max: None, folder: self.project.folder() };
+        let opts = Opts { scale, corners: Corners::Transparent, bleed_px: 0, bleed_style: 0, default_symbol: st.default_set_symbol, art_max: None, folder: self.project.folder() };
         let r = render::render(&card, &opts);
         let rgba = crate::gfx::to_rgba(&r.img);
         match crate::export::write_png_dpi(&p, &rgba, r.img.width(), r.img.height(), crate::export::dpi_for_scale(scale)) {
@@ -756,13 +756,15 @@ impl App {
         std::thread::spawn(move || {
             let card = if !c.scryfall_id.is_empty() { scryfall::by_id(&c.scryfall_id) } else { scryfall::named(&name) };
             let res = card.and_then(|card| {
-                let url = scryfall::art_url(&card, "art_crop", c.face as usize);
+                let kind = if c.full_image { "png" } else { "art_crop" };
+                let url = scryfall::art_url(&card, kind, c.face as usize);
                 if url.is_empty() {
                     return Err("No art available for this card.".to_string());
                 }
                 let set = card["set"].as_str().unwrap_or("").to_string();
                 let artist = card["artist"].as_str().unwrap_or("").to_string();
-                scryfall::download(&url, &folder, &format!("{name} ({set})")).map(|p| (p, artist))
+                let suffix = if c.full_image { " card" } else { "" };
+                scryfall::download(&url, &folder, &format!("{name} ({set}){suffix}")).map(|p| (p, artist))
             });
             let msg = match res {
                 Ok((p, a)) => JobResult::ArtDownloaded { card_id: c.id.clone(), path: Ok(p), artist: a },
@@ -903,7 +905,7 @@ impl App {
         }
         self.preview_key = key;
         self.preview_gen += 1;
-        let opts = Opts { scale: PREVIEW_SCALE * ppp, corners: Corners::Transparent, bleed_px: 0, default_symbol: self.project.settings.default_set_symbol, art_max: Some(1600), folder: self.project.folder() };
+        let opts = Opts { scale: PREVIEW_SCALE * ppp, corners: Corners::Transparent, bleed_px: 0, bleed_style: 0, default_symbol: self.project.settings.default_set_symbol, art_max: Some(1600), folder: self.project.folder() };
         let _ = self.preview_tx.send(PreviewJob { seq: self.preview_gen, card, opts });
     }
 
@@ -1321,7 +1323,7 @@ impl App {
     fn sheet_numbers(&self) -> HashMap<String, (usize, usize)> {
         let g = crate::export::Grid::new(&self.project.settings);
         let per = g.per_page().max(1);
-        let cards = self.view_cards();
+        let cards = crate::export::sorted(&self.view_cards(), &self.project.settings.sort);
         let mut out = HashMap::new();
         let mut n = 0usize;
         for c in cards.iter().filter(|c| !c.back_only) {
@@ -1371,15 +1373,18 @@ impl App {
     fn card_list(&mut self, ui: &mut egui::Ui) {
         self.deck_tabs(ui);
         ui.add_space(2.0);
+        // search box takes what's left; the two filters have a fixed width (long choices are
+        // cut short instead of widening the panel)
         ui.horizontal(|ui| {
-            ui.label("Search");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width((ui.available_width() - 260.0).max(80.0)).hint_text("name, real name or type"));
-            egui::ComboBox::from_id_salt("tfilter").width(100.0).selected_text(self.type_filter.clone()).show_ui(ui, |ui| {
+            let combos = 108.0 + 118.0 + 2.0 * ui.spacing().item_spacing.x + 24.0;
+            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width((ui.available_width() - combos).max(60.0)).hint_text("🔍 Search cards"));
+            egui::ComboBox::from_id_salt("tfilter").width(108.0).truncate().selected_text(self.type_filter.clone()).show_ui(ui, |ui| {
                 for f in util::TYPE_FILTERS {
                     ui.selectable_value(&mut self.type_filter, f.to_string(), f);
                 }
             });
-            egui::ComboBox::from_id_salt("pfilter").width(130.0).selected_text(self.progress_filter.clone()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("pfilter").width(118.0).truncate().selected_text(self.progress_filter.clone()).show_ui(ui, |ui| {
+                ui.set_min_width(170.0);
                 for f in util::FILTERS {
                     ui.selectable_value(&mut self.progress_filter, f.to_string(), f);
                 }
@@ -1418,6 +1423,28 @@ impl App {
         let ok = if self.dark { Color32::from_rgb(110, 220, 140) } else { Color32::from_rgb(21, 128, 61) };
         let warn = if self.dark { Color32::from_rgb(251, 191, 36) } else { Color32::from_rgb(180, 83, 9) };
         let muted = ui.visuals().weak_text_color();
+        if rows.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                let msg = if self.project.cards.is_empty() {
+                    "No cards yet.\nAdd one with ➕ New card, 🔍 Search Scryfall or Import."
+                } else if self.deck.is_some() && !self.project.cards.iter().any(|c| self.in_view(c)) {
+                    "This deck is empty.\nRight-click cards in All cards > Move to deck."
+                } else {
+                    "No cards match these filters."
+                };
+                ui.label(RichText::new(msg).weak());
+                if !self.filter.is_empty() || self.type_filter != util::TYPE_FILTERS[0] || self.progress_filter != util::FILTERS[0] {
+                    ui.add_space(6.0);
+                    if ui.button("Clear filters").clicked() {
+                        self.filter.clear();
+                        self.type_filter = util::TYPE_FILTERS[0].into();
+                        self.progress_filter = util::FILTERS[0].into();
+                    }
+                }
+            });
+            return;
+        }
         let mut clicked: Option<(usize, Modifiers)> = None;
         let scroll_to = self.editor.scroll_to.take();
         use egui_extras::{Column, TableBuilder};
@@ -1487,7 +1514,10 @@ impl App {
                 });
                 row.col(|ui| {
                     // ↻ has a back face, ↪ is only printed as a back
-                    let shown = if c.back_only { format!("↪ {}", c.name) } else if !c.back.is_empty() { format!("{} ↻", c.name) } else { c.name.clone() };
+                    let mut shown = if c.back_only { format!("↪ {}", c.name) } else if !c.back.is_empty() { format!("{} ↻", c.name) } else { c.name.clone() };
+                    if c.commander {
+                        shown = format!("👑 {shown}");
+                    }
                     ui.add(egui::Label::new(txt(&shown)).truncate().selectable(false)).on_hover_text(status.as_str());
                 });
                 row.col(|ui| {
@@ -1527,7 +1557,7 @@ impl App {
                 }
                 let idx = *i;
                 resp.context_menu(|ui| {
-                    for (label, act) in [("Duplicate", "dup"), ("Delete", "del"), ("Mark done / not done", "done"), ("Download original art", "art"), ("Move up", "up"), ("Move down", "down")] {
+                    for (label, act) in [("Duplicate", "dup"), ("Delete", "del"), ("Mark done / not done", "done"), ("Download original art", "art"), ("Choose printing…", "prints"), ("Set / remove as commander", "cmd"), ("Move up", "up"), ("Move down", "down")] {
                         if act == "art" || act == "up" {
                             ui.separator();
                         }
@@ -1604,6 +1634,15 @@ impl App {
                 "del" => self.delete_selected(false),
                 "done" => self.toggle_done(),
                 "art" => self.download_original_art(&id),
+                "prints" => crate::tools::open_prints(self, &id),
+                "cmd" => {
+                    let sel = if self.selected.is_empty() { vec![id.clone()] } else { self.selected.clone() };
+                    let on = !self.project.cards.iter().filter(|c| sel.contains(&c.id)).all(|c| c.commander);
+                    for c in self.project.cards.iter_mut().filter(|c| sel.contains(&c.id)) {
+                        c.commander = on;
+                    }
+                    self.changed();
+                }
                 "up" => self.move_card(-1),
                 _ => self.move_card(1),
             }

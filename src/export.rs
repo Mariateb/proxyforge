@@ -40,6 +40,58 @@ pub fn expand(cards: &[Card]) -> Vec<&Card> {
     cards.iter().filter(|c| !c.back_only).flat_map(|c| std::iter::repeat_n(c, c.copies.max(0) as usize)).collect()
 }
 
+pub const SORTS: [(&str, &str); 7] = [("", "As in the card list"), ("type", "By card type"), ("color", "By color"), ("mana", "By mana value"), ("name", "By proxy name"), ("real", "By real card name"), ("rarity", "By rarity")];
+
+/// The cards in print order. Any sort other than the list order puts the commander first
+/// and tokens last.
+pub fn sorted(cards: &[Card], key: &str) -> Vec<Card> {
+    let mut v = cards.to_vec();
+    if key.is_empty() {
+        return v;
+    }
+    let is_land = |c: &Card| c.type_line.to_lowercase().contains("land");
+    let type_rank = |c: &Card| -> usize {
+        let t = c.type_line.to_lowercase();
+        ["creature", "planeswalker", "battle", "instant", "sorcery", "artifact", "enchantment", "land"].iter().position(|x| t.contains(x)).unwrap_or(8)
+    };
+    let color_rank = |c: &Card| -> usize {
+        if is_land(c) {
+            return 8;
+        }
+        let id = crate::tools::identity(c);
+        match id.len() {
+            0 => 6,
+            1 => "WUBRG".find(&id).unwrap_or(5),
+            _ => 5,
+        }
+    };
+    let rarity_rank = |c: &Card| ["M", "R", "U", "C"].iter().position(|r| *r == c.rarity).unwrap_or(4);
+    let lower = |s: &str| s.trim().to_lowercase();
+    v.sort_by(|a, b| {
+        let group = |c: &Card| if c.commander { 0 } else if c.is_token() { 2 } else { 1 };
+        group(a).cmp(&group(b)).then_with(|| match key {
+            "type" => type_rank(a).cmp(&type_rank(b)).then(lower(&a.name).cmp(&lower(&b.name))),
+            "color" => color_rank(a).cmp(&color_rank(b)).then(crate::tools::mana_value(&a.mana_cost).total_cmp(&crate::tools::mana_value(&b.mana_cost))).then(lower(&a.name).cmp(&lower(&b.name))),
+            "mana" => is_land(a).cmp(&is_land(b)).then(crate::tools::mana_value(&a.mana_cost).total_cmp(&crate::tools::mana_value(&b.mana_cost))).then(lower(&a.name).cmp(&lower(&b.name))),
+            "name" => lower(&a.name).cmp(&lower(&b.name)),
+            "real" => lower(&crate::tools::real_name(a)).cmp(&lower(&crate::tools::real_name(b))),
+            "rarity" => rarity_rank(a).cmp(&rarity_rank(b)).then(lower(&a.name).cmp(&lower(&b.name))),
+            _ => std::cmp::Ordering::Equal,
+        })
+    });
+    v
+}
+
+pub const BLEED_STYLES: [(&str, &str); 3] = [("stretch", "Stretch the edge"), ("mirror", "Mirror the edge"), ("black", "Black")];
+
+pub fn bleed_style(st: &ProjectSettings) -> u8 {
+    match st.bleed_style.as_str() {
+        "mirror" => 1,
+        "black" => 2,
+        _ => 0,
+    }
+}
+
 /// The card printed on the back of `c`, if it has one.
 pub fn back_face<'a>(project: &'a Project, c: &Card) -> Option<&'a Card> {
     if c.back.is_empty() || c.back == c.id {
@@ -291,10 +343,11 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
     let scale = st.export_scale.clamp(1, 6) as f32;
     let dpi = dpi_for_scale(scale);
     let bleed_px = (g.bleed / 25.4 * dpi).round() as u32;
-    let items = expand(cards);
+    let sorted_cards = sorted(cards, &st.sort);
+    let items = expand(&sorted_cards);
     // render each distinct card (and back face) once, in parallel
     let uniq = distinct_with_backs(project, &items);
-    let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, default_symbol: st.default_set_symbol, art_max: None, folder: project.folder() };
+    let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, bleed_style: crate::export::bleed_style(st), default_symbol: st.default_set_symbol, art_max: None, folder: project.folder() };
     let done = progress.unwrap_or_default();
     let rendered: Vec<(String, u32, u32, Vec<u8>)> = uniq
         .par_iter()
@@ -571,7 +624,7 @@ pub fn export_pngs(project: &Project, cards: &[Card], folder: &Path, corners: Co
             folder.join(format!("{name}.png"))
         })
         .collect();
-    let opts = Opts { scale, corners, bleed_px, default_symbol: st.default_set_symbol, art_max: None, folder: project.folder() };
+    let opts = Opts { scale, corners, bleed_px, bleed_style: crate::export::bleed_style(st), default_symbol: st.default_set_symbol, art_max: None, folder: project.folder() };
     let done = progress.unwrap_or_default();
     cards.par_iter().zip(names.par_iter()).try_for_each(|(c, out)| {
         let r = render::render(c, &opts);
@@ -630,11 +683,12 @@ pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_page
     let st = &project.settings;
     let g = Grid::new(st);
     let k = px_per_mm;
-    let items = expand(cards);
+    let sorted_cards = sorted(cards, &st.sort);
+    let items = expand(&sorted_cards);
     let items: Vec<&Card> = items.into_iter().take(g.per_page() * max_pages).collect();
     let scale = CARD_W_MM * k / BASE_W;
     let bleed_px = (g.bleed * k).round() as u32;
-    let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, default_symbol: st.default_set_symbol, art_max: Some(900), folder: project.folder() };
+    let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, bleed_style: crate::export::bleed_style(st), default_symbol: st.default_set_symbol, art_max: Some(900), folder: project.folder() };
     let uniq = distinct_with_backs(project, &items);
     let rendered: HashMap<String, Img> = uniq.par_iter().map(|c| (c.id.clone(), render::render(c, &opts).img)).collect();
     let common_back: Option<Img> = if st.print_backs && !st.back_image.trim().is_empty() {
@@ -682,4 +736,22 @@ pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_page
         }
     }
     pages
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    #[test]
+    fn by_mana() {
+        let c = |n: &str, cost: &str, t: &str| Card { name: n.into(), mana_cost: cost.into(), type_line: t.into(), ..Default::default() };
+        let mut cmd = c("Yuuma", "{4}{U}{R}", "Legendary Creature");
+        cmd.commander = true;
+        let mut tok = c("Ogre", "", "Token Creature — Ogre");
+        tok.token = true;
+        let cards = vec![tok, c("Island", "", "Basic Land — Island"), c("Big", "{5}", "Sorcery"), cmd, c("Bolt", "{R}", "Instant")];
+        let names: Vec<String> = sorted(&cards, "mana").into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["Yuuma", "Bolt", "Big", "Island", "Ogre"]);
+        let names: Vec<String> = sorted(&cards, "type").into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["Yuuma", "Bolt", "Big", "Island", "Ogre"]);
+    }
 }

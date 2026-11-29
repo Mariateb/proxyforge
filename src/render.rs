@@ -113,6 +113,8 @@ pub struct Opts {
     pub scale: f32,
     pub corners: Corners,
     pub bleed_px: u32,
+    /// 0 = stretch the edge, 1 = mirror the edge, 2 = black.
+    pub bleed_style: u8,
     pub default_symbol: bool,
     /// Downscale very large art first (faster previews).
     pub art_max: Option<u32>,
@@ -121,7 +123,7 @@ pub struct Opts {
 
 impl Opts {
     pub fn new(scale: f32, folder: Option<PathBuf>) -> Opts {
-        Opts { scale, corners: Corners::Black, bleed_px: 0, default_symbol: true, art_max: None, folder }
+        Opts { scale, corners: Corners::Black, bleed_px: 0, bleed_style: 0, default_symbol: true, art_max: None, folder }
     }
 }
 
@@ -178,6 +180,17 @@ pub fn load_art(path: &Path, max: Option<u32>) -> Option<Arc<Img>> {
 /// Native size of an image file without keeping it (for the art info line).
 pub fn art_size(path: &Path) -> Option<(u32, u32)> {
     image::image_dimensions(path).ok()
+}
+
+/// The crop used when the card has none: centered, or for whole-card pictures with a print
+/// bleed, the card inside the bleed (1/8" on every side of a 63 x 88 mm card).
+pub fn card_default_crop(card: &Card, img_w: f32, img_h: f32, box_w: f32, box_h: f32) -> Crop {
+    if card.full_image && card.image_bleed {
+        let (bw, bh) = (3.175 / (63.0 + 6.35), 3.175 / (88.0 + 6.35));
+        let inner = Crop { x: bw, y: bh, w: 1.0 - 2.0 * bw, h: 1.0 - 2.0 * bh };
+        return fit_crop(inner, img_w, img_h, box_w, box_h);
+    }
+    default_crop(img_w, img_h, box_w, box_h)
 }
 
 pub fn default_crop(img_w: f32, img_h: f32, box_w: f32, box_h: f32) -> Crop {
@@ -275,6 +288,9 @@ pub fn token_has_text(card: &Card) -> bool {
 }
 
 pub fn art_box(card: &Card) -> BoxF {
+    if card.full_image {
+        return FULL_ART;
+    }
     match card.frame.as_str() {
         "designation" => D_ART,
         _ if card.borderless => FULL_ART,
@@ -432,7 +448,7 @@ fn art(cx: &Ctx, img: &mut Img, b: BoxF, mask: Option<&Gray>) {
         None => placeholder(bw, bh),
         Some(src) => {
             let (sw, sh) = (src.width() as f32, src.height() as f32);
-            let c = cx.card.crop.unwrap_or_else(|| default_crop(sw, sh, w, h));
+            let c = cx.card.crop.unwrap_or_else(|| card_default_crop(cx.card, sw, sh, w, h));
             let c = fit_crop(c, sw, sh, w, h);
             gfx::resize_region(&src, (c.x * sw) as f64, (c.y * sh) as f64, (c.w * sw) as f64, (c.h * sh) as f64, bw, bh)
         }
@@ -1317,7 +1333,10 @@ pub fn render(card: &Card, opts: &Opts) -> Rendered {
     // dungeon rooms sit on light floors whatever the frame
     let base_text = if card.frame == "dungeon" { [0, 0, 0, 255] } else { ink };
     let mut cx = Ctx { card, s, w, h, opts, ratio: 1.0, ink, name_ink: hex(&card.name_color), text_ink: hex(&card.text_color).unwrap_or(base_text) };
-    if card.is_planeswalker() {
+    if card.full_image {
+        // a whole card picture: printed as it is, no frame or text drawn over it
+        art(&cx, &mut img, FULL_ART, None);
+    } else if card.is_planeswalker() {
         render_pw(&mut cx, &mut img);
     } else if card.frame == "designation" {
         render_designation(&mut cx, &mut img);
@@ -1332,8 +1351,21 @@ pub fn render(card: &Card, opts: &Opts) -> Rendered {
     } else {
         render_normal(&mut cx, &mut img);
     }
-    info(&cx, &mut img);
+    if !card.full_image {
+        info(&cx, &mut img);
+    }
     let ratio = cx.ratio;
+    // the bleed is made from the square card, so the extra edge continues the frame or art
+    let bleed = (opts.bleed_px > 0).then(|| match opts.bleed_style {
+        1 => mirror_bleed(&img, opts.bleed_px),
+        2 => {
+            let b = opts.bleed_px;
+            let mut out = gfx::filled(w + 2 * b, h + 2 * b, [0, 0, 0, 255]);
+            gfx::over(&mut out, &img, b as i32, b as i32);
+            out
+        }
+        _ => add_bleed(&img, opts.bleed_px),
+    });
     match opts.corners {
         Corners::Square => {}
         Corners::Black | Corners::Color(_) | Corners::Transparent => {
@@ -1347,10 +1379,36 @@ pub fn render(card: &Card, opts: &Opts) -> Rendered {
             }
         }
     }
-    if opts.bleed_px > 0 {
-        img = add_bleed(&img, opts.bleed_px);
+    if let Some(mut out) = bleed {
+        // the card (with its corners) sits in the middle of its bleed
+        gfx::over(&mut out, &img, opts.bleed_px as i32, opts.bleed_px as i32);
+        img = out;
     }
     Rendered { img, text_ratio: ratio }
+}
+
+/// Bleed made of the card's edge reflected outward (looks natural on art that reaches the edge).
+fn mirror_bleed(img: &Img, b: u32) -> Img {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let bb = b as i64;
+    let (ow, oh) = (w + 2 * bb, h + 2 * bb);
+    let mut out = gfx::filled(ow as u32, oh as u32, [0, 0, 0, 255]);
+    let src = img.data();
+    let d = out.data_mut();
+    let refl = |v: i64, n: i64| -> i64 {
+        let v = if v < 0 { -v - 1 } else if v >= n { 2 * n - v - 1 } else { v };
+        v.clamp(0, n - 1)
+    };
+    for y in 0..oh {
+        let sy = refl(y - bb, h);
+        for x in 0..ow {
+            let sx = refl(x - bb, w);
+            let si = ((sy * w + sx) * 4) as usize;
+            let di = ((y * ow + x) * 4) as usize;
+            d[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
 }
 
 /// Extend the outer edge pixels outward (for printing with bleed).

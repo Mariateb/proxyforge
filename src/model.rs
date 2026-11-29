@@ -134,6 +134,12 @@ pub struct Card {
     pub text_color: String,
     /// Fingerprint of the card when it was last printed (to print only what changed).
     pub printed: String,
+    /// The picture is a whole card (a real card scan or a ready-made proxy): print it as is.
+    pub full_image: bool,
+    /// That picture includes a print bleed edge (MPCFill / print-shop files), trimmed off.
+    pub image_bleed: bool,
+    /// This card is the deck's commander (for the Commander checks).
+    pub commander: bool,
 }
 
 impl Default for Card {
@@ -191,6 +197,9 @@ impl Default for Card {
             name_color: String::new(),
             text_color: String::new(),
             printed: String::new(),
+            full_image: false,
+            image_bleed: false,
+            commander: false,
         }
     }
 }
@@ -270,6 +279,10 @@ pub struct ProjectSettings {
     pub back_image: String,
     /// Deck names in this project (cards say which one they belong to).
     pub decks: Vec<String>,
+    /// How the bleed edge is made: "stretch", "mirror" or "black".
+    pub bleed_style: String,
+    /// Order of the cards on the sheets.
+    pub sort: String,
     /// Sheet background (hex), e.g. black so a slightly off cut doesn't show white.
     pub page_color: String,
     /// Cut mark color (hex).
@@ -297,6 +310,8 @@ impl Default for ProjectSettings {
             print_backs: false,
             back_image: String::new(),
             decks: Vec::new(),
+            bleed_style: "stretch".into(),
+            sort: String::new(),
             page_color: "#FFFFFF".into(),
             cut_color: "#000000".into(),
         }

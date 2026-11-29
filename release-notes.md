@@ -1,23 +1,19 @@
-**New in 3.4.0**
+**New in 3.5.0**
 
-**Look & customization**
-- Transform icons rebuilt from the real layers (disc, rim and icon), like printed double-faced cards.
-- Showcase frame art for Normal and Saga cards: Praetor, Snow, Classic shifted, Paradox.
-- Card presets: save a card's style (look, options, colors, text sizes) and apply it to other cards, in any project.
-- Text colors for the name and rules text, and quick Small / Large text sizes.
-- Art adjustments: brightness, contrast and saturation.
-- Set symbol maker: shape, letters and rarity color.
-- Cleaner editor: one row of looks, options as toggles, colors side by side.
+**Real cards next to your proxies**
+- Real card pictures: in Search Scryfall or Import decklist, choose "Real card picture" for cards you don't need to customize (basic lands, staples). They print as the official image, on the same sheets as your proxies.
+- Your own ready-made images (MPCFill, print-shop files): Art tab > "A whole card". Tick "has a print bleed edge" and the extra border is trimmed.
+- Print picker: Art tab > Printings… (or right-click a card) shows every printing with its picture; pick the art you want.
 
-**Decks**
-- Several decks in one project, with tabs above the card list.
-- Deck stats: mana curve, colors, card types, proxy progress.
-- Export a decklist (real names, or with your proxy names).
-- Rename many cards from a pasted list ("Proxy name = Real card").
-- Duplicate warnings, and a Duplicates filter.
-- Change copies directly in the card list; the Sheet column shows where each card prints.
+**Printing**
+- Bleed style: stretch the edge, mirror it (best on borderless art) or black.
+- Card order: as in the list, or by type, color, mana value, name, real name or rarity. The commander goes first, tokens last.
 
-**Printing & sharing**
-- Print only what changed since your last PDF.
-- Duplex test sheet to check double-sided alignment.
-- Pack a project and all its pictures into one .zip, and open it on another computer.
+**Commander checks** (View > Deck stats)
+- Mark your commander (right-click > Set as commander). Checks 100 cards, singleton, color identity and Game Changers for your bracket.
+
+**Fixes and polish**
+- Fixed the card list breaking (and refusing to resize) with the "Original flavor text" filter.
+- Empty list now says why, with a "Clear filters" button.
+- Edit many can now change the look, color, frame art and deck.
+- Redesigned Search Scryfall and Import decklist windows, tidier Art tab, clearer tabs, and the same main-button style in every window.

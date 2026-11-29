@@ -121,8 +121,8 @@ impl Issues {
 pub fn issues(card: &Card, art_exists: bool, small_text: bool) -> Issues {
     Issues {
         art: !art_exists && crate::render::art_box(card).2 > 0.0,
-        flavor: !card.original_flavor.trim().is_empty() && card.flavor_text.trim() == card.original_flavor.trim(),
-        name: !card.original_name.is_empty() && card.name.trim().to_lowercase() == card.original_name.trim().to_lowercase(),
+        flavor: !card.full_image && !card.original_flavor.trim().is_empty() && card.flavor_text.trim() == card.original_flavor.trim(),
+        name: !card.full_image && !card.original_name.is_empty() && card.name.trim().to_lowercase() == card.original_name.trim().to_lowercase(),
         text: small_text,
     }
 }

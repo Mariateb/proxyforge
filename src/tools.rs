@@ -19,11 +19,12 @@ pub struct Tools {
     pub decklist: Option<DecklistDlg>,
     pub symbol: Option<SymbolDlg>,
     pub preset_name: Option<String>,
+    pub prints: Option<PrintsDlg>,
 }
 
 impl Tools {
     pub fn any_open(&self) -> bool {
-        self.rename.is_some() || self.stats || self.decklist.is_some() || self.symbol.is_some() || self.preset_name.is_some()
+        self.rename.is_some() || self.stats || self.decklist.is_some() || self.symbol.is_some() || self.preset_name.is_some() || self.prints.is_some()
     }
 }
 
@@ -53,6 +54,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if let Some(mut d) = app.tools.symbol.take() {
         if symbol_ui(app, ctx, &mut d) {
             app.tools.symbol = Some(d);
+        }
+    }
+    if let Some(mut d) = app.tools.prints.take() {
+        if prints_ui(app, ctx, &mut d) {
+            app.tools.prints = Some(d);
         }
     }
     if let Some(mut n) = app.tools.preset_name.take() {
@@ -351,6 +357,27 @@ fn stats_ui(app: &mut App, ctx: &egui::Context) {
                 });
             });
         });
+        section(ui, "Commander checks", |ui| {
+            let ok_c = Color32::from_rgb(90, 190, 120);
+            let warn_c = Color32::from_rgb(230, 160, 50);
+            for ch in commander_checks(&cards) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if ch.ok { "✔" } else { "⚠" }).color(if ch.ok { ok_c } else { warn_c }));
+                    ui.label(&ch.title);
+                });
+                if !ch.detail.is_empty() {
+                    ui.indent(ui.id().with(&ch.title), |ui| {
+                        let shown: Vec<&String> = ch.detail.iter().take(8).collect();
+                        let mut t = shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+                        if ch.detail.len() > 8 {
+                            t += &format!(" and {} more", ch.detail.len() - 8);
+                        }
+                        ui.add(egui::Label::new(RichText::new(t).weak().small()).wrap());
+                    });
+                }
+            }
+            hint(ui, "Color identity is read from the mana symbols in each card's cost and text. Game Changers list as of November 2026.");
+        });
         section(ui, "Proxy progress", |ui| {
             let done = cards.iter().filter(|c| c.done).count();
             let named = cards.iter().filter(|c| !c.original_name.is_empty() && c.name.trim().to_lowercase() != c.original_name.trim().to_lowercase()).count();
@@ -367,6 +394,161 @@ fn stats_ui(app: &mut App, ctx: &egui::Context) {
     if !open {
         app.tools.stats = false;
     }
+}
+
+
+// ============================================================================= commander checks
+/// The Commander "Game Changers" list (as of November 2026; it changes from time to time).
+pub const GAME_CHANGERS: [&str; 53] = [
+    "Ad Nauseam",
+    "Ancient Tomb",
+    "Aura Shards",
+    "Biorhythm",
+    "Bolas's Citadel",
+    "Braids, Cabal Minion",
+    "Chrome Mox",
+    "Coalition Victory",
+    "Consecrated Sphinx",
+    "Crop Rotation",
+    "Cyclonic Rift",
+    "Demonic Tutor",
+    "Drannith Magistrate",
+    "Enlightened Tutor",
+    "Farewell",
+    "Field of the Dead",
+    "Fierce Guardianship",
+    "Force of Will",
+    "Gaea's Cradle",
+    "Gamble",
+    "Gifts Ungiven",
+    "Glacial Chasm",
+    "Grand Arbiter Augustin IV",
+    "Grim Monolith",
+    "Humility",
+    "Imperial Seal",
+    "Intuition",
+    "Jeska's Will",
+    "Lion's Eye Diamond",
+    "Mana Vault",
+    "Mishra's Workshop",
+    "Mox Diamond",
+    "Mystical Tutor",
+    "Narset, Parter of Veils",
+    "Natural Order",
+    "Necropotence",
+    "Notion Thief",
+    "Opposition Agent",
+    "Orcish Bowmasters",
+    "Panoptic Mirror",
+    "Rhystic Study",
+    "Seedborn Muse",
+    "Serra's Sanctum",
+    "Smothering Tithe",
+    "Survival of the Fittest",
+    "Teferi's Protection",
+    "Tergrid, God of Fright",
+    "Thassa's Oracle",
+    "The One Ring",
+    "The Tabernacle at Pendrell Vale",
+    "Underworld Breach",
+    "Vampiric Tutor",
+    "Worldly Tutor",
+];
+
+/// Cards a deck may run any number of.
+const ANY_NUMBER: [&str; 12] = ["Relentless Rats", "Rat Colony", "Shadowborn Apostle", "Persistent Petitioners", "Dragon's Approach", "Slime Against Humanity", "Hare Apparent", "Templar Knight", "Cid, Timeless Artificer", "Seven Dwarves", "Nazgûl", "Tempest Hawk"];
+
+pub fn real_name(c: &Card) -> String {
+    let n = if c.original_name.trim().is_empty() { c.name.trim() } else { c.original_name.trim() };
+    n.split(" // ").next().unwrap_or(n).to_string()
+}
+
+/// Colors a card's mana symbols (cost and rules text) use: a subset of "WUBRG".
+pub fn identity(c: &Card) -> String {
+    let mut have = [false; 5];
+    let mut scan = |t: &str| {
+        let mut rest = t;
+        while let Some(i) = rest.find('{') {
+            let Some(j) = rest[i..].find('}') else { break };
+            let sym = &rest[i + 1..i + j];
+            for (k, col) in ["W", "U", "B", "R", "G"].iter().enumerate() {
+                if sym.split('/').any(|p| p == *col) {
+                    have[k] = true;
+                }
+            }
+            rest = &rest[i + j + 1..];
+        }
+    };
+    scan(&c.mana_cost);
+    scan(&c.rules_text);
+    for a in &c.abilities {
+        scan(&a.text);
+    }
+    if have.iter().all(|h| !h) {
+        // no symbols (e.g. a whole-card picture): fall back to the frame colors
+        for col in [&c.color, &c.color2] {
+            if let Some(k) = ["W", "U", "B", "R", "G"].iter().position(|x| x == col) {
+                have[k] = true;
+            }
+        }
+    }
+    ["W", "U", "B", "R", "G"].iter().zip(have).filter(|(_, h)| *h).map(|(c, _)| *c).collect()
+}
+
+pub struct Check {
+    pub ok: bool,
+    pub title: String,
+    pub detail: Vec<String>,
+}
+
+pub fn commander_checks(cards: &[Card]) -> Vec<Check> {
+    let deck: Vec<&Card> = cards.iter().filter(|c| !c.back_only && !c.is_token() && c.copies > 0).collect();
+    let cmd: Vec<&Card> = deck.iter().copied().filter(|c| c.commander).collect();
+    let mut out = vec![];
+    // commander
+    out.push(match cmd.len() {
+        0 => Check { ok: false, title: "No commander chosen".into(), detail: vec!["Right-click your commander in the card list > Set as commander.".into()] },
+        1 | 2 => Check { ok: true, title: format!("Commander: {}", cmd.iter().map(|c| real_name(c)).collect::<Vec<_>>().join(" + ")), detail: vec![] },
+        n => Check { ok: false, title: format!("{n} commanders marked"), detail: vec!["A deck has one commander (two with Partner or a Background).".into()] },
+    });
+    // size
+    let total: i64 = deck.iter().map(|c| c.copies).sum();
+    out.push(Check { ok: total == 100, title: format!("{total} cards{}", if total == 100 { "" } else { " (a Commander deck has exactly 100, commander included)" }), detail: vec![] });
+    // singleton
+    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    for c in &deck {
+        let basic = c.type_line.to_lowercase().contains("basic");
+        if basic {
+            continue;
+        }
+        *counts.entry(real_name(c)).or_default() += c.copies;
+    }
+    let extra: Vec<String> = counts.iter().filter(|(n, k)| **k > 1 && !ANY_NUMBER.iter().any(|a| a.eq_ignore_ascii_case(n))).map(|(n, k)| format!("{k}× {n}")).collect();
+    out.push(Check { ok: extra.is_empty(), title: if extra.is_empty() { "Singleton: one copy of each card".into() } else { format!("{} card(s) with more than one copy", extra.len()) }, detail: extra });
+    // color identity
+    if !cmd.is_empty() {
+        let allowed: String = cmd.iter().map(|c| identity(c)).collect();
+        let outside: Vec<String> = deck
+            .iter()
+            .filter(|c| !c.commander)
+            .filter_map(|c| {
+                let id = identity(c);
+                let bad: String = id.chars().filter(|ch| !allowed.contains(*ch)).collect();
+                (!bad.is_empty()).then(|| format!("{} ({bad})", real_name(c)))
+            })
+            .collect();
+        let shown = if allowed.is_empty() { "colorless".to_string() } else { allowed.chars().collect::<std::collections::BTreeSet<_>>().into_iter().collect() };
+        out.push(Check { ok: outside.is_empty(), title: if outside.is_empty() { format!("Color identity: everything fits {shown}") } else { format!("{} card(s) outside {shown}", outside.len()) }, detail: outside });
+    }
+    // game changers
+    let gc: Vec<String> = deck.iter().filter(|c| GAME_CHANGERS.iter().any(|g| g.eq_ignore_ascii_case(&real_name(c)))).map(|c| real_name(c)).collect();
+    let bracket = match gc.len() {
+        0 => "fits brackets 1–2",
+        1..=3 => "bracket 3 at most allows 3",
+        _ => "bracket 4 or higher",
+    };
+    out.push(Check { ok: gc.len() <= 3, title: format!("{} Game Changer(s): {bracket}", gc.len()), detail: gc });
+    out
 }
 
 // ============================================================================= decklist export
@@ -630,6 +812,194 @@ fn symbol_ui(app: &mut App, ctx: &egui::Context, d: &mut SymbolDlg) -> bool {
     open && !close
 }
 
+// ============================================================================= print picker
+pub struct PrintsDlg {
+    card_id: String,
+    name: String,
+    prints: Vec<Value>,
+    status: String,
+    list_rx: Option<std::sync::mpsc::Receiver<Result<Vec<Value>, String>>>,
+    thumb_rx: Option<std::sync::mpsc::Receiver<(String, Vec<u8>)>>,
+    thumbs: std::collections::HashMap<String, TextureHandle>,
+    sel: Option<usize>,
+    use_info: bool,
+}
+
+/// Every printing of the card, with its picture, to choose the art (or the real card picture).
+pub fn open_prints(app: &mut App, card_id: &str) {
+    let Some(i) = app.idx(card_id) else { return };
+    let c = &app.project.cards[i];
+    let name = if c.original_name.trim().is_empty() { c.name.trim().to_string() } else { c.original_name.trim().to_string() };
+    if name.is_empty() {
+        app.message("Choose a printing", "Type the real card name first.");
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = format!("!\"{name}\"");
+    std::thread::spawn(move || {
+        let mut all = vec![];
+        let mut page = 1;
+        loop {
+            match crate::scryfall::search(&q, "en", "prints", page, "released", false) {
+                Ok((mut v, more, _)) => {
+                    all.append(&mut v);
+                    if !more || page >= 4 {
+                        break;
+                    }
+                    page += 1;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(Ok(all));
+    });
+    app.tools.prints = Some(PrintsDlg {
+        card_id: card_id.to_string(),
+        name,
+        prints: vec![],
+        status: "Looking up every printing…".into(),
+        list_rx: Some(rx),
+        thumb_rx: None,
+        thumbs: Default::default(),
+        sel: None,
+        use_info: false,
+    });
+}
+
+fn print_label(p: &Value) -> String {
+    let year = p["released_at"].as_str().unwrap_or("").get(..4).unwrap_or("").to_string();
+    format!("{} {} · {year}", p["set"].as_str().unwrap_or("").to_uppercase(), p["collector_number"].as_str().unwrap_or(""))
+}
+
+fn prints_ui(app: &mut App, ctx: &egui::Context, d: &mut PrintsDlg) -> bool {
+    let mut open = true;
+    let mut close = false;
+    if let Some(rx) = &d.list_rx {
+        match rx.try_recv() {
+            Ok(Ok(v)) => {
+                d.status = if v.is_empty() { "No printings found on Scryfall.".into() } else { format!("{} printing(s). Click one, then Use this printing (or double-click).", v.len()) };
+                // fetch the small pictures one after another (Scryfall asks for calm request rates)
+                let urls: Vec<(String, String)> = v.iter().map(|p| (p["id"].as_str().unwrap_or("").to_string(), crate::scryfall::art_url(p, "small", 0))).collect();
+                let (tx, trx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    for (id, url) in urls {
+                        if url.is_empty() {
+                            continue;
+                        }
+                        if let Ok(b) = crate::scryfall::fetch_bytes(&url) {
+                            if tx.send((id, b)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+                d.thumb_rx = Some(trx);
+                d.prints = v;
+                d.list_rx = None;
+            }
+            Ok(Err(e)) => {
+                d.status = e;
+                d.list_rx = None;
+            }
+            Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+        }
+    }
+    if let Some(rx) = &d.thumb_rx {
+        while let Ok((id, b)) = rx.try_recv() {
+            if let Some(img) = gfx::decode(&b) {
+                let ci = egui::ColorImage::from_rgba_premultiplied([img.width() as usize, img.height() as usize], img.data());
+                d.thumbs.insert(id.clone(), ctx.load_texture(format!("pp{id}"), ci, egui::TextureOptions::LINEAR));
+            }
+        }
+        if d.thumbs.len() < d.prints.len() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+    }
+    let full = app.idx(&d.card_id).map(|i| app.project.cards[i].full_image).unwrap_or(false);
+    let mut apply: Option<usize> = None;
+    window(ctx, "Choose a printing").open(&mut open).default_size([760.0, 600.0]).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading(&d.name);
+            ui.label(RichText::new(&d.status).weak());
+        });
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                for (k, p) in d.prints.iter().enumerate() {
+                    let id = p["id"].as_str().unwrap_or("");
+                    let sel = d.sel == Some(k);
+                    let fill = if sel { ui.visuals().selection.bg_fill } else { ui.visuals().extreme_bg_color };
+                    let r = egui::Frame::new().fill(fill).corner_radius(8).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(112.0);
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(112.0, 156.0), Sense::hover());
+                            match d.thumbs.get(id) {
+                                Some(t) => {
+                                    ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                }
+                                None => {
+                                    ui.painter().rect_filled(rect, 6.0, ui.visuals().faint_bg_color);
+                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(16.0), ui.visuals().weak_text_color());
+                                }
+                            }
+                            ui.add(egui::Label::new(RichText::new(print_label(p)).small()).truncate());
+                            ui.add(egui::Label::new(RichText::new(p["set_name"].as_str().unwrap_or("")).small().weak()).truncate());
+                        });
+                    });
+                    let resp = ui.interact(r.response.rect, egui::Id::new(("pp", k)), Sense::click());
+                    if resp.clicked() {
+                        d.sel = Some(k);
+                    }
+                    if resp.double_clicked() {
+                        apply = Some(k);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.checkbox(&mut d.use_info, "Also use this printing's set code, number, rarity and artist");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if full { "Uses the whole card picture." } else { "Uses this printing's art for your frame." }).weak().small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary(ui, "Use this printing", d.sel.is_some()) {
+                    apply = d.sel;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+    });
+    if let Some(k) = apply {
+        if let (Some(p), Some(i)) = (d.prints.get(k).cloned(), app.idx(&d.card_id)) {
+            let c = &mut app.project.cards[i];
+            c.scryfall_id = p["id"].as_str().unwrap_or("").to_string();
+            if d.use_info {
+                c.set_code = p["set"].as_str().unwrap_or("").to_uppercase();
+                c.collector_number = p["collector_number"].as_str().unwrap_or("").to_string();
+                c.artist = p["artist"].as_str().unwrap_or("").to_string();
+                c.rarity = match p["rarity"].as_str().unwrap_or("") {
+                    "common" => "C",
+                    "uncommon" => "U",
+                    "rare" => "R",
+                    "mythic" => "M",
+                    _ => "S",
+                }
+                .into();
+            }
+            app.changed();
+            let id = d.card_id.clone();
+            app.download_original_art(&id);
+            close = true;
+        }
+    }
+    open && !close
+}
+
 // ============================================================================= pack / unpack
 /// Write the project and every picture it uses into one .zip file.
 pub fn pack(project: &Project, out: &Path) -> Result<usize, String> {
@@ -749,6 +1119,19 @@ pub fn is_zip(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checks() {
+        let mut deck = vec![Card { name: "Yuuma".into(), original_name: "The Locust God".into(), mana_cost: "{4}{U}{R}".into(), commander: true, ..Default::default() }];
+        deck.push(Card { original_name: "Rhystic Study".into(), mana_cost: "{2}{U}".into(), ..Default::default() });
+        deck.push(Card { original_name: "Swords to Plowshares".into(), mana_cost: "{W}".into(), ..Default::default() });
+        deck.push(Card { original_name: "Island".into(), type_line: "Basic Land — Island".into(), copies: 97, mana_cost: String::new(), color: "U".into(), ..Default::default() });
+        let c = commander_checks(&deck);
+        assert!(c[0].ok);
+        assert!(c[1].ok, "{}", c[1].title);
+        assert!(c[2].ok);
+        assert!(!c[3].ok && c[3].detail[0].starts_with("Swords"));
+        assert_eq!(c[4].detail, vec!["Rhystic Study".to_string()]);
+    }
     #[test]
     fn mv() {
         assert_eq!(mana_value("{4}{U}{R}"), 6.0);
