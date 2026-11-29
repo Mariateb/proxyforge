@@ -22,7 +22,10 @@ then print them on sheets ready to cut.
 - Several decks per project, deck stats with Commander checks, decklist export, rename from a list, duplicate warnings.
 - Card presets, showcase frames, text colors, art adjustments, a set symbol maker.
 - Pack a project with all its pictures into one .zip to share it.
-- Card list categories you can rename and fold, filled in from a decklist's section titles.
+- Card list categories you can rename and fold, filled in from a decklist's section titles;
+  print some categories only, or each one on its own sheets.
+- Import from a deck link (Archidekt, Moxfield, MTGGoldfish, TappedOut) and add common tokens
+  (Treasure, Food, Banana…) ready-made, even offline.
 - Quick to use: command palette (Ctrl+K), copy/paste cards and styles, drag to reorder, sortable list,
   big preview with magnifier and real-size view, spell check, automatic backups, missing-art finder.
 - Updates itself: when a new version is out, click **Update now**.

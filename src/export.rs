@@ -40,7 +40,51 @@ pub fn expand(cards: &[Card]) -> Vec<&Card> {
     cards.iter().filter(|c| !c.back_only).flat_map(|c| std::iter::repeat_n(c, c.copies.max(0) as usize)).collect()
 }
 
-pub const SORTS: [(&str, &str); 7] = [("", "As in the card list"), ("type", "By card type"), ("color", "By color"), ("mana", "By mana value"), ("name", "By proxy name"), ("real", "By real card name"), ("rarity", "By rarity")];
+pub const SORTS: [(&str, &str); 8] = [("", "As in the card list"), ("category", "By category"), ("type", "By card type"), ("color", "By color"), ("mana", "By mana value"), ("name", "By proxy name"), ("real", "By real card name"), ("rarity", "By rarity")];
+
+/// The cards in print order for these settings ("By category" follows the card list's
+/// category order, cards without a category last).
+pub fn sorted_for(cards: &[Card], st: &ProjectSettings) -> Vec<Card> {
+    if st.sort != "category" {
+        return sorted(cards, &st.sort);
+    }
+    let mut order: Vec<&str> = st.categories.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+    for c in cards {
+        if !c.category.is_empty() && !order.contains(&c.category.as_str()) {
+            order.push(&c.category);
+        }
+    }
+    let rank = |c: &Card| if c.category.is_empty() { usize::MAX } else { order.iter().position(|o| *o == c.category).unwrap_or(usize::MAX - 1) };
+    let mut v = cards.to_vec();
+    v.sort_by_key(|c| rank(c));
+    v
+}
+
+/// The cards placed on the sheets, sheet by sheet. With "By category" and "new sheet per
+/// category", a category change starts a new sheet.
+pub fn layout<'a>(items: &[&'a Card], per: usize, st: &ProjectSettings) -> Vec<Vec<&'a Card>> {
+    let per = per.max(1);
+    let split = st.sort == "category" && st.cat_new_sheet;
+    let mut pages: Vec<Vec<&Card>> = vec![];
+    let mut cur: Vec<&Card> = vec![];
+    for c in items {
+        let new_cat = split && cur.last().is_some_and(|l: &&Card| l.category != c.category);
+        if cur.len() == per || new_cat {
+            pages.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        pages.push(cur);
+    }
+    pages
+}
+
+/// How many sheets these cards take.
+pub fn sheet_count(cards: &[Card], st: &ProjectSettings) -> usize {
+    let s = sorted_for(cards, st);
+    layout(&expand(&s), Grid::new(st).per_page(), st).len()
+}
 
 /// The cards in print order. Any sort other than the list order puts the commander first
 /// and tokens last.
@@ -343,7 +387,7 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
     let scale = st.export_scale.clamp(1, 6) as f32;
     let dpi = dpi_for_scale(scale);
     let bleed_px = (g.bleed / 25.4 * dpi).round() as u32;
-    let sorted_cards = sorted(cards, &st.sort);
+    let sorted_cards = sorted_for(cards, st);
     let items = expand(&sorted_cards);
     // render each distinct card (and back face) once, in parallel
     let uniq = distinct_with_backs(project, &items);
@@ -389,7 +433,8 @@ pub fn export_pdf(project: &Project, cards: &[Card], out: &Path, progress: Optio
     let mut page_ids = vec![];
     let per = g.per_page();
     let any_faces = items.iter().any(|c| back_face(project, c).is_some());
-    let chunks: Vec<&[&Card]> = if items.is_empty() { vec![&[][..]] } else { items.chunks(per).collect() };
+    let sheets = layout(&items, per, st);
+    let chunks: Vec<&[&Card]> = if sheets.is_empty() { vec![&[][..]] } else { sheets.iter().map(|p| p.as_slice()).collect() };
     for chunk in chunks {
         let mut ops = background_ops(st, pw, ph) + &calib_ops(st, pw, ph);
         let mut used = vec![];
@@ -683,9 +728,10 @@ pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_page
     let st = &project.settings;
     let g = Grid::new(st);
     let k = px_per_mm;
-    let sorted_cards = sorted(cards, &st.sort);
-    let items = expand(&sorted_cards);
-    let items: Vec<&Card> = items.into_iter().take(g.per_page() * max_pages).collect();
+    let sorted_cards = sorted_for(cards, st);
+    let all = expand(&sorted_cards);
+    let sheets: Vec<Vec<&Card>> = layout(&all, g.per_page(), st).into_iter().take(max_pages).collect();
+    let items: Vec<&Card> = sheets.iter().flatten().copied().collect();
     let scale = CARD_W_MM * k / BASE_W;
     let bleed_px = (g.bleed * k).round() as u32;
     let opts = Opts { scale, corners: Corners::Color(hex_rgb(&st.page_color, [255, 255, 255])), bleed_px, bleed_style: crate::export::bleed_style(st), default_symbol: st.default_set_symbol, art_max: Some(900), folder: project.folder() };
@@ -706,7 +752,7 @@ pub fn preview_pages(project: &Project, cards: &[Card], px_per_mm: f32, max_page
     let bg = hex_rgb(&st.page_color, [255, 255, 255]);
     let blank = || gfx::filled((g.w * k) as u32, (g.h * k) as u32, [bg[0], bg[1], bg[2], 255]);
     let mut pages = vec![];
-    for chunk in items.chunks(g.per_page()) {
+    for chunk in &sheets {
         let mut page = blank();
         for (i, c) in chunk.iter().enumerate() {
             let (x0, y0) = g.slot(i);

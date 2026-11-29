@@ -488,6 +488,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("search", "Search Scryfall…", "Ctrl+F"),
     ("decklist", "Import a decklist…", ""),
     ("precon", "Import a precon deck…", ""),
+    ("tokens", "Add common tokens (Treasure, Food, Banana…)", ""),
     ("newcat", "New category (with the selected cards)", ""),
     ("foldall", "Fold all categories", ""),
     ("unfoldall", "Unfold all categories", ""),
@@ -525,6 +526,7 @@ pub fn run(app: &mut App, ctx: &egui::Context, id: &str) {
         "search" => crate::dialogs::open_search(app),
         "decklist" => crate::dialogs::open_decklist(app),
         "precon" => crate::precons::open(app),
+        "tokens" => crate::tokens::open(app),
         "newcat" => {
             let name = app.new_category();
             let ids = app.selected.clone();

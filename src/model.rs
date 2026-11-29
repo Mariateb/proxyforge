@@ -294,6 +294,8 @@ pub struct ProjectSettings {
     pub categories: Vec<String>,
     /// Categories folded shut in the card list.
     pub collapsed: Vec<String>,
+    /// With the "By category" card order: each category starts on a new sheet.
+    pub cat_new_sheet: bool,
     /// Sheet background (hex), e.g. black so a slightly off cut doesn't show white.
     pub page_color: String,
     /// Cut mark color (hex).
@@ -326,6 +328,7 @@ impl Default for ProjectSettings {
             print_log: Vec::new(),
             categories: Vec::new(),
             collapsed: Vec::new(),
+            cat_new_sheet: false,
             page_color: "#FFFFFF".into(),
             cut_color: "#000000".into(),
         }

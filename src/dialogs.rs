@@ -592,17 +592,36 @@ pub struct DeckDlg {
     source: String,
     /// section titles of the list become categories of the card list
     cats: bool,
+    /// deck link (Archidekt, Moxfield…) and its download
+    link: String,
+    link_job: Option<std::sync::mpsc::Receiver<Result<(String, String), String>>>,
+    link_err: String,
+}
+
+fn start_link(d: &mut DeckDlg) {
+    let url = d.link.trim().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::decklinks::fetch(&url));
+    });
+    d.link_job = Some(rx);
+    d.link_err.clear();
 }
 
 pub fn open_decklist(app: &mut App) {
     if app.dialogs.decklist.is_none() {
-        app.dialogs.decklist = Some(DeckDlg { text: String::new(), lang: 0, dl: true, real: false, deck: String::new(), source: String::new(), cats: true });
+        app.dialogs.decklist = Some(DeckDlg { text: String::new(), lang: 0, dl: true, real: false, deck: String::new(), source: String::new(), cats: true, link: String::new(), link_job: None, link_err: String::new() });
     }
 }
 
 /// Open the decklist window already filled in (used by the precon browser).
 pub fn open_decklist_with(app: &mut App, text: String, deck: String, source: String) {
-    app.dialogs.decklist = Some(DeckDlg { text, lang: 0, dl: true, real: false, deck, source, cats: true });
+    app.dialogs.decklist = Some(DeckDlg { text, lang: 0, dl: true, real: false, deck, source, cats: true, link: String::new(), link_job: None, link_err: String::new() });
+}
+
+/// Import a list right away (no window), e.g. the common tokens picked in their window.
+pub fn import_list_now(app: &mut App, text: &str, cats: bool) {
+    start_decklist(app, text, "en", true, false, "", cats);
 }
 
 fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, deck: &str, cats: bool) -> bool {
@@ -627,10 +646,29 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, d
             }
         };
         let mut todo: Vec<(i64, Value, String, usize, bool, String)> = found.into_iter().map(|(k, sc)| (entries[k].qty, sc, entries[k].proxy.clone(), entries[k].line, entries[k].commander, entries[k].category.clone())).collect();
+        let mut made: Vec<(usize, Card)> = vec![];
+        let mut builtin: Vec<String> = vec![];
         for t in &tokens {
             match scryfall::find_token(&t.name, &t.filters) {
                 Ok(Some(sc)) => todo.push((t.qty, sc, t.proxy.clone(), t.line, false, t.category.clone())),
-                _ => missing.push(format!("{} (token)", t.name)),
+                // no official token (or offline): a built-in one if ProxyForge knows it
+                _ => match crate::tokens::find(&t.name, &t.filters) {
+                    Some(b) => {
+                        let mut card = crate::tokens::make(b, t.qty);
+                        if !t.proxy.is_empty() {
+                            card.name = t.proxy.clone();
+                        }
+                        if cats {
+                            card.category = t.category.clone();
+                        }
+                        if !deck.is_empty() {
+                            card.deck = deck.clone();
+                        }
+                        made.push((t.line, card));
+                        builtin.push(t.name.clone());
+                    }
+                    None => missing.push(format!("{} (token)", t.name)),
+                },
             }
         }
         todo.sort_by_key(|t| t.3);
@@ -675,7 +713,9 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, d
                 }
             }
         }
-        JobResult::Imported { cards, missing }
+        // built-in tokens after the official ones (they were listed together under Tokens:)
+        cards.extend(made.into_iter().map(|(_, c)| c));
+        JobResult::Imported { cards, missing, builtin }
     });
     true
 }
@@ -695,6 +735,47 @@ fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
             ui.selectable_value(&mut d.real, true, "🃏  Real card pictures").on_hover_text("The official card images, printed as they are");
         });
         ui.add_space(6.0);
+        // ---- deck link
+        if let Some(rx) = &d.link_job {
+            match rx.try_recv() {
+                Ok(Ok((name, text))) => {
+                    d.text = text;
+                    d.link_job = None;
+                    if !name.is_empty() {
+                        d.source = name.clone();
+                        if d.deck.is_empty() {
+                            d.deck = name;
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    d.link_err = e;
+                    d.link_job = None;
+                }
+                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            }
+        }
+        // a link pasted in the list box moves to the link field
+        if crate::decklinks::is_link(&d.text) && d.link_job.is_none() {
+            d.link = d.text.trim().to_string();
+            d.text.clear();
+            start_link(d);
+        }
+        ui.horizontal(|ui| {
+            let busy = d.link_job.is_some();
+            let go = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut d.link).desired_width(440.0).hint_text(format!("🔗 Or paste a deck link: {}", crate::decklinks::SITES)));
+            let enter = go.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if busy {
+                ui.spinner();
+                ui.label(RichText::new("Getting the deck…").weak());
+            } else if (ui.add_enabled(!d.link.trim().is_empty(), egui::Button::new("Get the list")).clicked() || enter) && !d.link.trim().is_empty() {
+                start_link(d);
+            }
+        });
+        if !d.link_err.is_empty() {
+            ui.colored_label(ui.visuals().warn_fg_color, &d.link_err);
+        }
+        ui.add_space(4.0);
         hint(ui, "One card per line: \u{201c}1 Sol Ring\u{201d} or \u{201c}1 Sol Ring (C21) 263\u{201d}. Add a proxy name after \u{201c}=\u{201d}: \u{201c}1 Sol Ring = Hakkero\u{201d}. Tokens go under a \u{201c}Tokens:\u{201d} line.");
         ui.add_space(4.0);
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -749,8 +830,10 @@ fn decklist_ui(app: &mut App, ctx: &egui::Context, d: &mut DeckDlg) -> bool {
 pub struct ExportDlg {
     pdf: bool,
     corners: usize,
-    /// 0 = all cards (shown deck), 1 = selected, 2 = changed since the last print
+    /// 0 = all cards (shown deck), 1 = selected, 2 = changed since the last print, 3 = some categories
     scope: u8,
+    /// categories to print with scope 3 ("" = cards without a category)
+    picks: Vec<String>,
     st: model::ProjectSettings,
     // live preview of the sheets
     preview: Vec<(TextureHandle, bool)>,
@@ -780,6 +863,11 @@ pub fn open_export_now(app: &mut App) {
         pdf: true,
         corners: 0,
         scope: 0,
+        picks: {
+            let mut all = app.category_order();
+            all.push(String::new());
+            all
+        },
         st: app.project.settings.clone(),
         preview: vec![],
         preview_key: String::new(),
@@ -796,7 +884,14 @@ fn store_settings(app: &mut App, st: &model::ProjectSettings) {
     }
 }
 
-fn export_cards(app: &App, scope: u8) -> Vec<Card> {
+fn export_cards(app: &App, scope: u8, picks: &[String]) -> Vec<Card> {
+    if scope == 3 {
+        // the chosen categories ("" = cards without one); back faces come along
+        let mut v: Vec<Card> = app.view_cards().into_iter().filter(|c| !c.back_only && picks.contains(&c.category)).collect();
+        let backs: Vec<Card> = v.iter().filter_map(|c| export::back_face(&app.project, c).cloned()).filter(|b| !v.iter().any(|x| x.id == b.id)).collect();
+        v.extend(backs);
+        return v;
+    }
     if scope == 2 {
         let mut v: Vec<Card> = app.view_cards().into_iter().filter(|c| !c.back_only && c.changed_since_print()).collect();
         let backs: Vec<Card> = v.iter().filter_map(|c| export::back_face(&app.project, c).cloned()).filter(|b| !v.iter().any(|x| x.id == b.id)).collect();
@@ -832,7 +927,7 @@ fn remember_dir(p: &Path) {
 }
 
 fn run_export(app: &mut App, d: &ExportDlg) -> bool {
-    let cards = export_cards(app, d.scope);
+    let cards = export_cards(app, d.scope, &d.picks);
     run_export_cards(app, d, cards, None)
 }
 
@@ -933,7 +1028,7 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn export_preview_key(app: &App, d: &ExportDlg) -> String {
-    format!("{}|{}|{}|{}", serde_json::to_string(&d.st).unwrap_or_default(), d.scope, d.pdf, app.project.cards.len())
+    format!("{}|{}|{}|{}|{}", serde_json::to_string(&d.st).unwrap_or_default(), d.scope, d.pdf, app.project.cards.len(), d.picks.join("\u{1}"))
 }
 
 fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
@@ -947,6 +1042,17 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
         Some(d) => format!("{d} ({fronts})"),
         None => format!("All cards ({fronts})"),
     };
+    // categories present in the shown cards, in list order ("" last)
+    let cats: Vec<String> = {
+        let mut v: Vec<String> = app.category_order().into_iter().filter(|k| view.iter().any(|c| c.category == *k)).collect();
+        if !v.is_empty() && view.iter().any(|c| c.category.is_empty() && !c.back_only) {
+            v.push(String::new());
+        }
+        v
+    };
+    if cats.is_empty() && d.scope == 3 {
+        d.scope = 0;
+    }
     let n_sel = app.selected.len();
     if n_sel == 0 {
         if d.scope == 1 {
@@ -969,7 +1075,7 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
         if d.preview_job.is_none() && d.preview_key != key {
             let mut project = app.project.clone();
             project.settings = d.st.clone();
-            let cards = export_cards(app, d.scope);
+            let cards = export_cards(app, d.scope, &d.picks);
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let _ = tx.send(export::preview_pages(&project, &cards, 2.4, 4));
@@ -987,6 +1093,40 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
             segmented(ui, &mut d.pdf, "📄  PDF sheets to print", "🖼  One PNG per card");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.radio_value(&mut d.scope, 2, format!("Changed since last print ({n_changed})")).on_hover_text("Cards that are new or were edited since you last saved a PDF");
+                if !cats.is_empty() {
+                    let n_picked = d.picks.iter().filter(|p| cats.contains(p)).count();
+                    let label = if d.scope == 3 { format!("Categories ({n_picked}) ⏷") } else { "Categories ⏷".to_string() };
+                    let r = ui.add(egui::RadioButton::new(d.scope == 3, label)).on_hover_text("Print only some categories of the card list");
+                    if r.clicked() {
+                        d.scope = 3;
+                    }
+                    egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.label(RichText::new("Print these categories").weak().small());
+                        for k in &cats {
+                            let shown = if k.is_empty() { "No category".to_string() } else { k.clone() };
+                            let n: i64 = view.iter().filter(|c| !c.back_only && c.category == *k).map(|c| c.copies.max(0)).sum();
+                            let mut on = d.picks.contains(k);
+                            if ui.checkbox(&mut on, format!("{shown} ({n})")).changed() {
+                                if on {
+                                    d.picks.push(k.clone());
+                                } else {
+                                    d.picks.retain(|p| p != k);
+                                }
+                                d.scope = 3;
+                            }
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.small_button("All").clicked() {
+                                d.picks = cats.clone();
+                            }
+                            if ui.small_button("None").clicked() {
+                                d.picks.clear();
+                            }
+                        });
+                    });
+                }
                 ui.add_enabled_ui(n_sel > 0, |ui| {
                     ui.radio_value(&mut d.scope, 1, format!("Selected ({n_sel})"));
                 });
@@ -1040,8 +1180,13 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
                                     }
                                 })
                                 .response
-                                .on_hover_text("Sorting puts the commander first and tokens last");
+                                .on_hover_text("Sorting puts the commander first and tokens last. By category follows the card list's categories.");
                             });
+                            if st.sort == "category" {
+                                row(ui, "", |ui| {
+                                    ui.checkbox(&mut st.cat_new_sheet, "Each category on a new sheet").on_hover_text("Easier to sort after cutting; leaves some empty spaces");
+                                });
+                            }
                             row(ui, "Gap between cards", |ui| {
                                 ui.add(egui::DragValue::new(&mut st.gap_mm).range(0.0..=10.0).speed(0.05).fixed_decimals(1).suffix(" mm"));
                             });
@@ -1196,8 +1341,9 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
         ui.horizontal(|ui| {
             let info = if d.pdf {
                 let g = export::Grid::new(&d.st);
-                let cards: i64 = export_cards(app, d.scope).iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
-                let sheets = (cards as usize).div_ceil(g.per_page().max(1));
+                let chosen = export_cards(app, d.scope, &d.picks);
+                let cards: i64 = chosen.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
+                let sheets = export::sheet_count(&chosen, &d.st);
                 format!("{cards} cards on {sheets} sheet(s), {} per sheet · ~{:.0} dpi · print at 100 % / actual size", g.per_page(), export::dpi_for_scale(d.st.export_scale as f32))
             } else {
                 format!("~{:.0} dpi PNG files", export::dpi_for_scale(d.st.export_scale as f32))
@@ -1254,7 +1400,7 @@ fn export_ui(app: &mut App, ctx: &egui::Context, d: &mut ExportDlg) -> bool {
     if enlarge && !d.preview.is_empty() {
         let st = d.st.clone();
         store_settings(app, &st);
-        preview_pages(app, d.scope);
+        preview_pages(app, d.scope, &d.picks.clone());
     }
     open && !close
 }
@@ -1339,15 +1485,15 @@ pub struct PagesDlg {
     total: usize,
 }
 
-fn preview_pages(app: &mut App, scope: u8) {
-    let cards = export_cards(app, scope);
+fn preview_pages(app: &mut App, scope: u8, picks: &[String]) {
+    let cards = export_cards(app, scope, picks);
     if cards.is_empty() {
         return;
     }
     let project = app.project.clone();
     let g = export::Grid::new(&project.settings);
-    let items: i64 = cards.iter().filter(|c| !c.back_only).map(|c| c.copies.max(0)).sum();
-    let total = (items as usize).div_ceil(g.per_page().max(1)).max(1);
+    let _ = g;
+    let total = export::sheet_count(&cards, &project.settings).max(1);
     spawn(app, "Preparing the preview…", 0, move |_| JobResult::Pages(export::preview_pages(&project, &cards, 4.0, 30), total));
 }
 

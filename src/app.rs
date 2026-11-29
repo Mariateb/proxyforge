@@ -19,7 +19,7 @@ const AUTOSAVE: Duration = Duration::from_secs(60);
 
 // ---- background work --------------------------------------------------------------------
 pub enum JobResult {
-    Imported { cards: Vec<Card>, missing: Vec<String> },
+    Imported { cards: Vec<Card>, missing: Vec<String>, builtin: Vec<String> },
     ArtDownloaded { card_id: String, path: Result<PathBuf, String>, artist: String },
     Exported(Result<(String, PathBuf), String>),
     Pages(Vec<crate::export::PreviewPage>, usize),
@@ -123,6 +123,7 @@ pub struct App {
     pub viewer: Option<crate::qol::Viewer>,
     pub palette: Option<crate::qol::Palette>,
     pub precon: Option<crate::precons::PreconDlg>,
+    pub token_dlg: Option<crate::tokens::TokenDlg>,
     pub style_clip: Option<serde_json::Value>,
     /// Cards opened lately, newest first.
     pub recent_cards: Vec<String>,
@@ -251,6 +252,7 @@ impl App {
             viewer: None,
             palette: None,
             precon: None,
+            token_dlg: None,
             style_clip: None,
             recent_cards: vec![],
             list_sort: None,
@@ -559,6 +561,30 @@ impl App {
             self.project.settings.collapsed = all;
         }
         self.dirty = true;
+    }
+
+    /// Add finished cards (imports, built-in tokens) to the project and select the first.
+    pub fn add_cards(&mut self, cards: Vec<Card>) {
+        let first = cards.first().map(|c| c.id.clone());
+        for c in cards {
+            if !c.deck.is_empty() && !self.project.settings.decks.contains(&c.deck) {
+                self.project.settings.decks.push(c.deck.clone());
+            }
+            if !c.category.is_empty() && !self.project.settings.categories.contains(&c.category) {
+                self.keep_category_order();
+                self.project.settings.categories.push(c.category.clone());
+            }
+            let mut c = self.defaults(c, true);
+            if !c.art_path.is_empty() {
+                c.art_path = self.project.import_art(Path::new(&c.art_path));
+            }
+            self.project.cards.push(c);
+        }
+        if let Some(f) = first {
+            self.select(&f);
+        }
+        self.changed();
+        self.check_text_sizes();
     }
 
     pub fn select(&mut self, id: &str) {
@@ -1020,25 +1046,13 @@ impl App {
                     }
                 }
             }
-            JobResult::Imported { cards, missing } => {
+            JobResult::Imported { cards, missing, builtin } => {
                 let n = cards.len();
-                let first = cards.first().map(|c| c.id.clone());
-                for c in cards {
-                    if !c.deck.is_empty() && !self.project.settings.decks.contains(&c.deck) {
-                        self.project.settings.decks.push(c.deck.clone());
-                    }
-                    let mut c = self.defaults(c, true);
-                    if !c.art_path.is_empty() {
-                        c.art_path = self.project.import_art(Path::new(&c.art_path));
-                    }
-                    self.project.cards.push(c);
-                }
-                if let Some(f) = first {
-                    self.select(&f);
-                }
-                self.changed();
-                self.check_text_sizes();
+                self.add_cards(cards);
                 let mut msg = format!("Imported {n} card(s).");
+                if !builtin.is_empty() {
+                    msg += &format!("\n\nMade from ProxyForge's built-in tokens (no official token, or Scryfall couldn't be reached): {}", builtin.join(", "));
+                }
                 if !missing.is_empty() {
                     msg += &format!("\n\nNot found:\n{}", missing.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
                 }
@@ -1200,7 +1214,7 @@ impl App {
         }
         // list-only keys (not while typing or in a window)
         let typing = ctx.memory(|m| m.focused().is_some());
-        let busy = self.confirm.is_some() || self.dialogs.any_open() || self.tools.any_open() || self.palette.is_some() || self.viewer.is_some() || self.precon.is_some();
+        let busy = self.confirm.is_some() || self.dialogs.any_open() || self.tools.any_open() || self.palette.is_some() || self.viewer.is_some() || self.precon.is_some() || self.token_dlg.is_some();
         if !typing && !busy {
             if hit(sc(cmd, Key::A)) {
                 self.select_all();
@@ -1506,6 +1520,10 @@ impl App {
                     ui.close();
                     crate::precons::open(self);
                 }
+                if ui.button("Common tokens…").on_hover_text("Treasure, Food, Clue, Banana, Soldiers, Zombies… ready-made").clicked() {
+                    ui.close();
+                    crate::tokens::open(self);
+                }
                 if ui.button("Art from a folder…").clicked() {
                     ui.close();
                     dialogs::open_bulk_art(self);
@@ -1640,18 +1658,16 @@ impl App {
 
     /// Which sheet(s) each printed card lands on, for the shown deck.
     fn sheet_numbers(&self) -> HashMap<String, (usize, usize)> {
-        let g = crate::export::Grid::new(&self.project.settings);
-        let per = g.per_page().max(1);
-        let cards = crate::export::sorted(&self.view_cards(), &self.project.settings.sort);
-        let mut out = HashMap::new();
-        let mut n = 0usize;
-        for c in cards.iter().filter(|c| !c.back_only) {
-            let k = c.copies.max(0) as usize;
-            if k == 0 {
-                continue;
+        let st = &self.project.settings;
+        let g = crate::export::Grid::new(st);
+        let cards = crate::export::sorted_for(&self.view_cards(), st);
+        let items = crate::export::expand(&cards);
+        let mut out: HashMap<String, (usize, usize)> = HashMap::new();
+        for (pi, page) in crate::export::layout(&items, g.per_page(), st).iter().enumerate() {
+            for c in page {
+                let e = out.entry(c.id.clone()).or_insert((pi + 1, pi + 1));
+                e.1 = pi + 1;
             }
-            out.insert(c.id.clone(), (n / per + 1, (n + k - 1) / per + 1));
-            n += k;
         }
         out
     }
@@ -2525,6 +2541,7 @@ impl eframe::App for App {
         crate::qol::unused_ui(self, ctx);
         crate::qol::toast_ui(self, ctx);
         crate::precons::ui(self, ctx);
+        crate::tokens::ui(self, ctx);
         crate::qol::viewer_ui(self, ctx);
         crate::qol::palette_ui(self, ctx);
         if let Some(t) = &self.toast {

@@ -34,6 +34,17 @@ Decklist from Scryfall
    Section titles like \"Commander:\" or \"Lands\" and lines starting with // are skipped.
    You can also drop a .txt or .dec file on the window.
 
+Deck links
+   In the decklist window, paste a link from Archidekt, Moxfield, MTGGoldfish or TappedOut and click
+   Get the list. The deck's categories (Archidekt) or tags (Moxfield) become categories of the card list.
+   Private decks can't be read: export them as text on the site and paste the list instead.
+
+Common tokens (Import > Common tokens…)
+   Treasure, Food, Clue, Blood, Map, Banana, Soldiers, Zombies, Thopters and more, ready-made.
+   With internet they get the official token art; tokens with no official card (like Banana) are made
+   from the built-in version. In a decklist's \"Tokens:\" section, the built-in ones are used whenever
+   Scryfall has no match.
+
 Precon decks (Import > Precon deck…)
    Every preconstructed deck: Commander decks, theme decks, intro and planeswalker decks,
    Challenger decks, Jumpstart, Secret Lair and more. Search by name, set code or year,
@@ -135,6 +146,12 @@ Four abilities switch to the tall frame.",
         "Export (Ctrl+P) > Print-ready PDF. Cards are exactly 63 × 88 mm.
 
 Print at 100 % / \"actual size\". \"Fit to page\" makes the cards too small.
+
+Which cards
+   • All cards, the selected ones, the ones changed since the last print, or some Categories
+     (tick them in the Categories list at the top of the Export window).
+   • Card order > By category follows the card list's categories; tick \"Each category on a new sheet\"
+     to keep categories apart after cutting.
 
 Settings
    • Bleed: extends each card's edge a little, so a slightly off cut still looks clean.
