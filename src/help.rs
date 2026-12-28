@@ -105,9 +105,9 @@ Dungeons have no art.",
     ),
     (
         "Frames, colors & special cards",
-        "Pick a look (Normal, Planeswalker, Saga, Dungeon, Monarch), then mix any options on top:
+        "Pick a look (Normal, Planeswalker, Saga, Dungeon), or one under Other looks (Monarch, Class, Case, Adventure, Omen, Battle, Split, Room, Aftermath), then mix any options on top:
    • Token: token frame with a rounded art window and a centered name.
-   • Borderless: the art fills the whole card, on every look.
+   • Borderless: the art fills the whole card, on every look. The See-through text box slider then lets the art show through the rules box.
    • Legendary crown, Land texture, Big mana symbol.
    • Back-face colors: darker frame with white text, like the back of transforming cards.
    • Transform icon: sun, moon, modal triangles and more, at the start of the title.
@@ -137,6 +137,21 @@ Dungeons
    One room per line, with where it leads:
    Yawning Portal — You gain 1 life. (Leads to: Dungeon Level)
    Without \"Leads to\", an empty line starts the next floor.
+
+Classes
+   Level 1 text first, then a line like \"{1}{G}: Level 2\" before each next level's text.
+
+Cases
+   The case's ability, then \"To solve — condition\" and \"Solved — ability\".
+
+Adventure and Omen
+   The creature or permanent goes in the normal fields; the spell goes in the Adventure spell (or Omen spell) section below the text.
+
+Battles
+   The defense goes in the Defense field. The card is printed sideways. Put the card it turns into on its Back side.
+
+Split, Room and Aftermath
+   The left (or top) half uses the normal fields, the other half the Second half section, with its own color and, if you like, its own art. Aftermath halves are printed one upright, one sideways.
 
 Planeswalkers: one ability per row, leave the cost empty for a static ability.
 Four abilities switch to the tall frame.",

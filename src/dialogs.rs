@@ -1911,7 +1911,7 @@ fn bulk_edit_ui(app: &mut App, ctx: &egui::Context, d: &mut BulkEditDlg) -> bool
             section(&mut cols[1], "Frame and deck", |ui| {
                 let decks = app.deck_names();
                 egui::Grid::new("bframe").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    let looks: Vec<(String, String)> = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+                    let looks: Vec<(String, String)> = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon")].iter().chain(crate::editor::OTHER_LOOKS.iter()).map(|(a, b)| (a.to_string(), b.to_string())).collect();
                     let colors: Vec<(String, String)> = model::COLORS.iter().map(|c| (c.to_string(), format!("{c} — {}", model::color_name(c)))).collect();
                     let skins: Vec<(String, String)> = render::SKINS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
                     let mut deck_opts: Vec<(String, String)> = decks.iter().map(|d| (d.clone(), d.clone())).collect();

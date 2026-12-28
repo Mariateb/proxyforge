@@ -394,3 +394,38 @@ pub fn adjust(img: &mut Img, brightness: f32, contrast: f32, saturation: f32) {
         px[2] = bl.clamp(0.0, am) as u8;
     }
 }
+
+/// The image turned a quarter turn counterclockwise (a sideways layout onto a portrait card).
+pub fn rotate_ccw(src: &Img) -> Img {
+    let (w, h) = (src.width(), src.height());
+    let mut out = new_img(h, w);
+    let s = src.data();
+    let d = out.data_mut();
+    for y in 0..h {
+        for x in 0..w {
+            // source (x, y) lands at (y, w - 1 - x)
+            let si = ((y * w + x) * 4) as usize;
+            let di = (((w - 1 - x) * h + y) * 4) as usize;
+            d[di..di + 4].copy_from_slice(&s[si..si + 4]);
+        }
+    }
+    out
+}
+
+/// Make a rectangle of the image partly transparent: `keep` = 1 leaves it, 0 clears it.
+pub fn fade_rect(img: &mut Img, x: f32, y: f32, w: f32, h: f32, keep: f32) {
+    let (iw, ih) = (img.width() as i64, img.height() as i64);
+    let (x0, y0) = ((x.round() as i64).clamp(0, iw), (y.round() as i64).clamp(0, ih));
+    let (x1, y1) = (((x + w).round() as i64).clamp(0, iw), ((y + h).round() as i64).clamp(0, ih));
+    let k = keep.clamp(0.0, 1.0);
+    let d = img.data_mut();
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let i = ((yy * iw + xx) * 4) as usize;
+            // premultiplied: scale every channel
+            for c in 0..4 {
+                d[i + c] = (d[i + c] as f32 * k).round() as u8;
+            }
+        }
+    }
+}

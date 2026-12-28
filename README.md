@@ -11,7 +11,7 @@ then print them on sheets ready to cut.
   official precon deck (Commander, Jumpstart, Secret Lair…).
 - Your own name on the card, with the real card's name in a small banner if you want it.
 - Drop an image on the window for the art; drag and scroll to place it, or crop precisely.
-- Frame looks: normal, planeswalker (3 and 4 abilities), saga, dungeon, monarch, with options
+- Frame looks: normal, planeswalker (3 and 4 abilities), saga, dungeon, monarch, class, case, adventure, omen, battle, split, room, aftermath, with options
   that combine freely: token, borderless, legendary crown, land texture, back-face colors,
   transform icons, big mana symbol. Any color, two-color frames and custom hex colors.
 - Double-faced cards: put any card on the back of another; two-faced Scryfall cards are linked

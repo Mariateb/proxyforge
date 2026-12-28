@@ -261,6 +261,10 @@ pub fn support(card: &Card) -> Support {
     match card.frame.as_str() {
         "planeswalker" => Support { skin: false, color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: true },
         "saga" => Support { skin: true, color: true, crown: true, land: true, big_symbol: false, inverted: true, icon: true },
+        "class" | "case" => Support { skin: true, color: true, crown: true, land: false, big_symbol: false, inverted: true, icon: true },
+        "battle" => Support { skin: false, color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: true },
+        "split" | "room" | "aftermath" => Support { skin: false, color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
+        "adventure" | "omen" => Support { skin: true, color: true, crown: true, land: false, big_symbol: false, inverted: true, icon: true },
         "dungeon" => Support { skin: false, color: true, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
         "designation" => Support { skin: false, color: false, crown: false, land: false, big_symbol: false, inverted: false, icon: false },
         _ => Support { skin: !tok, color: true, crown: true, land: !tok, big_symbol: !tok || token_has_text(card), inverted: !tok, icon: true },
@@ -295,6 +299,10 @@ pub fn art_box(card: &Card) -> BoxF {
         "designation" => D_ART,
         _ if card.borderless => FULL_ART,
         "saga" => S_ART,
+        "class" | "case" => C_ART,
+        "battle" => B_ART,
+        "aftermath" => B_ART,
+        "split" | "room" => N_ART,
         "dungeon" => (0.0, 0.0, 0.0, 0.0),
         "planeswalker" => PW.art,
         _ if card.token || card.frame == "token" => {
@@ -463,17 +471,23 @@ fn art(cx: &Ctx, img: &mut Img, b: BoxF, mask: Option<&Gray>) {
 }
 
 fn cost(cx: &Ctx, img: &mut Img, right: f32, top: f32, h: f32) -> f32 {
-    let codes = symbols::parse_cost(&cx.card.mana_cost);
+    cost_of(cx, img, &cx.card.mana_cost, right, top, h, 17.2)
+}
+
+/// Mana symbols right-aligned at `right`, centered in (top, h); `sym` is the symbol height.
+/// Returns the width used (card units).
+fn cost_of(cx: &Ctx, img: &mut Img, mana: &str, right: f32, top: f32, h: f32, sym: f32) -> f32 {
+    let codes = symbols::parse_cost(mana);
     if codes.is_empty() {
         return 0.0;
     }
     let s = cx.s;
-    let sym_h = (17.2 * s).round() as u32;
-    let gap = 1.4 * s;
+    let sym_h = (sym * s).round() as u32;
+    let gap = 1.4 * s * sym / 17.2;
     let ims: Vec<_> = codes.iter().map(|c| symbols::symbol(c, sym_h, true)).collect();
     let total: f32 = ims.iter().map(|i| i.width() as f32).sum::<f32>() + gap * (ims.len() as f32 - 1.0);
     let mut x = right * s - total;
-    let y = (top + (h - 17.2 * 165.0 / 178.0) / 2.0) * s - 0.4 * s;
+    let y = (top + (h - sym * 165.0 / 178.0) / 2.0) * s - 0.4 * s;
     for im in &ims {
         gfx::over(img, im, r(x), r(y));
         x += im.width() as f32 + gap;
@@ -715,6 +729,10 @@ fn text_box(cx: &mut Ctx, img: &mut Img, b: BoxF) {
         big_symbol_box(cx, img, b);
         return;
     }
+    if cx.card.frame == "adventure" || cx.card.frame == "omen" {
+        adventure_box(cx, img, b);
+        return;
+    }
     let (l, t, w, h) = b;
     let s = cx.s;
     let runs = rules_runs(cx.card);
@@ -725,6 +743,87 @@ fn text_box(cx: &mut Ctx, img: &mut Img, b: BoxF) {
     let (size, lines) = text::fit(&runs, w * s, (h - 4.0) * s, start, 6.0 * s);
     cx.ratio = cx.ratio.min(size / start);
     text::draw_lines_ink(img, &lines, l * s, t * s, w * s, h * s, size, cx.card.center_text, cx.text_ink);
+}
+
+/// The second half as a card of its own (for drawing it like one).
+pub fn half_card(card: &Card) -> Card {
+    let h = &card.half;
+    let mut c = card.clone();
+    c.name = h.name.clone();
+    c.original_name.clear();
+    c.show_original_name = false;
+    c.mana_cost = h.cost.clone();
+    c.type_line = if h.type_line.trim().is_empty() { card.type_line.clone() } else { h.type_line.clone() };
+    c.rules_text = h.rules.clone();
+    c.flavor_text.clear();
+    if !h.color.is_empty() {
+        c.color = h.color.clone();
+        c.color2.clear();
+    }
+    if !h.art_path.is_empty() {
+        c.art_path = h.art_path.clone();
+        c.crop = None;
+    }
+    c.power.clear();
+    c.toughness.clear();
+    c.loyalty.clear();
+    c.legendary = false;
+    c.transform_icon.clear();
+    c.frame = "normal".into();
+    c.half = Default::default();
+    c
+}
+
+/// Adventure / Omen: the spell on the left page of the text box, the card's own text on the right.
+fn adventure_box(cx: &mut Ctx, img: &mut Img, b: BoxF) {
+    let (l, t, w, h) = b;
+    let s = cx.s;
+    let half = half_card(cx.card);
+    let lw = w * 0.5 - 4.0;
+    let (rl, rw) = (l + w * 0.5 + 4.0, w * 0.5 - 4.0);
+    // the left page: tinted in the spell's color, with its own name and type bars
+    let tmp = Ctx { card: &half, s, w: cx.w, h: cx.h, opts: cx.opts, ratio: 1.0, ink: cx.ink, name_ink: cx.name_ink, text_ink: cx.text_ink };
+    let hf = frame_layers(&tmp, &normal_folder(&tmp), "card.jpg", false);
+    let edge = {
+        let d = hf.data();
+        let i = (((200.0 * s) as u32 * hf.width() + (26.0 * s) as u32) * 4) as usize;
+        [d[i], d[i + 1], d[i + 2], 255]
+    };
+    let (px, py, pw, ph) = (l - 3.0, t - 4.0, lw + 5.0, h + 6.0);
+    gfx::fill_rect(img, px * s, py * s, pw * s, ph * s, [edge[0], edge[1], edge[2], 70]);
+    gfx::stroke_polyline(img, &[(px * s, py * s), ((px + pw) * s, py * s), ((px + pw) * s, (py + ph) * s), (px * s, (py + ph) * s)], 2.2 * s, edge, true);
+    let bar = bar_texture(&hf, s, (60.0, 30.0, 300.0, 50.0));
+    let bar_h = 15.0;
+    let mut y = t - 1.0;
+    for (k, label) in [half.name.as_str(), half.type_line.as_str()].iter().enumerate() {
+        let band = gfx::resize(&bar, ((lw + 1.0) * s).round().max(1.0) as u32, (bar_h * s).round().max(1.0) as u32);
+        gfx::over(img, &band, r((l - 1.0) * s), r(y * s));
+        gfx::stroke_polyline(img, &[((l - 1.0) * s, y * s), ((l + lw) * s, y * s), ((l + lw) * s, (y + bar_h) * s), ((l - 1.0) * s, (y + bar_h) * s)], 1.0 * s, [0, 0, 0, 200], true);
+        let cw = if k == 0 { cost_of(&tmp, img, &half.mana_cost, l + lw - 3.0, y, bar_h, 11.0) } else { 0.0 };
+        let room = (lw - cw - 9.0) * s;
+        let label = text::smart_quotes(label);
+        let size = text::fit_single_line(&label, FontKind::Name, room, (if k == 0 { 10.5 } else { 9.0 }) * PT_TO_PX * s, 3.0);
+        text::draw_anchored(img, FontKind::Name, size, (l + 3.0) * s, (y + bar_h / 2.0 + 0.4) * s, &label, cx.ink, 'l', 'm');
+        y += bar_h + 1.5;
+    }
+    let start = nz(cx.card.text_size, 14.0) * PT_TO_PX * s;
+    let spell = text::tokenize(&half.rules_text, &half.name, cx.card.auto_italic_reminder, false);
+    let top = y + 1.0;
+    if !spell.is_empty() {
+        let (size, lines) = text::fit(&spell, (lw - 4.0) * s, (t + h - top - 2.0) * s, start * 0.86, 5.0 * s);
+        cx.ratio = cx.ratio.min(size / start);
+        text::draw_lines_ink(img, &lines, (l + 1.0) * s, top * s, (lw - 4.0) * s, (t + h - top) * s, size, false, cx.text_ink);
+    }
+    // the right page: the card's own rules and flavor
+    let runs = rules_runs(cx.card);
+    if !runs.is_empty() {
+        // stop above the power/toughness box
+        let has_pt = !(cx.card.power.trim().is_empty() && cx.card.toughness.trim().is_empty());
+        let h = if has_pt { h - 16.0 } else { h };
+        let (size, lines) = text::fit(&runs, rw * s, (h - 4.0) * s, start * 0.9, 5.0 * s);
+        cx.ratio = cx.ratio.min(size / start);
+        text::draw_lines_ink(img, &lines, rl * s, t * s, rw * s, h * s, size, cx.card.center_text, cx.text_ink);
+    }
 }
 
 fn big_symbol_box(cx: &mut Ctx, img: &mut Img, b: BoxF) {
@@ -907,16 +1006,38 @@ fn render_borderless(cx: &mut Ctx, img: &mut Img) {
     let (w, h, s) = (cx.w, cx.h, cx.s);
     let mask = assets::gray_scaled("borderless/borderless_mask.png", w, h);
     let shadow = cached_layer(format!("blshadow{w}x{h}"), || shadow_and_fade(&mask, s, 0.7));
-    gfx::over(img, &shadow, 0, 0);
+    let keep = text_keep(cx.card);
+    // the parchment of the text box, inside its border
+    let tb = (30.0 * s, 323.0 * s, 315.0 * s, 162.0 * s);
+    if keep < 1.0 {
+        let mut sh = (*shadow).clone();
+        gfx::fade_rect(&mut sh, tb.0, tb.1, tb.2, tb.3, keep);
+        gfx::over(img, &sh, 0, 0);
+    } else {
+        gfx::over(img, &shadow, 0, 0);
+    }
     let mut layer = (*frame).clone();
     gfx::apply_mask(&mut layer, &mask);
+    if keep < 1.0 {
+        gfx::fade_rect(&mut layer, tb.0, tb.1, tb.2, tb.3, keep);
+    }
     gfx::over(img, &layer, 0, 0);
     normal_overlay(cx, img, &frame, true);
+}
+
+/// How much of the text box to keep on a borderless card (1 = solid).
+fn text_keep(card: &Card) -> f32 {
+    if card.borderless { 1.0 - card.text_see_through.clamp(0.0, 0.7) } else { 1.0 }
 }
 
 /// Borderless for frames without a ready-made mask: keep only these frame parts
 /// (rounded boxes, in card units) over full-card art, with a soft shadow under them.
 fn keep_parts(cx: &Ctx, img: &mut Img, frame: &Img, key: &str, parts: &[BoxF]) {
+    keep_parts_text(cx, img, frame, key, parts, None);
+}
+
+/// [`keep_parts`] with the text panel `text` see-through as the card asks.
+fn keep_parts_text(cx: &Ctx, img: &mut Img, frame: &Img, key: &str, parts: &[BoxF], text: Option<BoxF>) {
     let (w, h, s) = (cx.w, cx.h, cx.s);
     let mask = cached_mask(format!("keep|{key}|{w}x{h}"), || {
         let mut m = Gray::new(w, h, 0);
@@ -929,9 +1050,20 @@ fn keep_parts(cx: &Ctx, img: &mut Img, frame: &Img, key: &str, parts: &[BoxF]) {
         m
     });
     let shadow = cached_layer(format!("keepsh|{key}|{w}x{h}"), || shadow_and_fade(&mask, s, 0.7));
-    gfx::over(img, &shadow, 0, 0);
+    let keep = text_keep(cx.card);
+    match (text, keep < 1.0) {
+        (Some((l, t, bw, bh)), true) => {
+            let mut sh = (*shadow).clone();
+            gfx::fade_rect(&mut sh, l * s, t * s, bw * s, bh * s, keep);
+            gfx::over(img, &sh, 0, 0);
+        }
+        _ => gfx::over(img, &shadow, 0, 0),
+    }
     let mut layer = frame.clone();
     gfx::apply_mask(&mut layer, &mask);
+    if let (Some((l, t, bw, bh)), true) = (text, keep < 1.0) {
+        gfx::fade_rect(&mut layer, l * s, t * s, bw * s, bh * s, keep);
+    }
     gfx::over(img, &layer, 0, 0);
 }
 
@@ -963,7 +1095,7 @@ fn render_token(cx: &mut Ctx, img: &mut Img) {
         } else {
             &[(20.0, 21.0, 335.0, 37.0), (20.0, 425.0, 335.0, 33.0)]
         };
-        keep_parts(cx, img, &frame, if has_text { "token2" } else { "token" }, parts);
+        keep_parts_text(cx, img, &frame, if has_text { "token2" } else { "token" }, parts, has_text.then_some((26.0, 383.0, 323.0, 103.0)));
     } else {
         gfx::over(img, &frame, 0, 0);
         let b = art_box(cx.card);
@@ -1278,18 +1410,29 @@ fn render_pw(cx: &mut Ctx, img: &mut Img) {
 
 // ---- bottom info line ------------------------------------------------------------------
 fn info(cx: &Ctx, img: &mut Img) {
+    info_at(cx, img, 24.0, 494.0, 504.0, 351.0, 511.0);
+}
+
+/// The info lines (collector number, set, artist, copyright) at these positions (card units).
+/// With `y1 == y2` everything goes on one line.
+fn info_at(cx: &Ctx, img: &mut Img, x: f32, y1: f32, y2: f32, right: f32, y_box: f32) {
     let card = cx.card;
     let s = cx.s;
     let size = 7.0 * PT_TO_PX * s * 0.92;
     let white = [255, 255, 255, 255];
-    let x = 24.0 * s;
-    let (y1, y2) = ((489.0 + 5.0) * s, (499.0 + 5.0) * s);
+    let one_line = (y1 - y2).abs() < 0.1;
+    let x = x * s;
+    let (y1, y2) = (y1 * s, y2 * s);
     let line1: Vec<&str> = [card.collector_number.trim(), card.rarity.trim()].into_iter().filter(|t| !t.is_empty()).collect();
+    let mut cxp = x;
     if !line1.is_empty() {
-        text::draw_anchored(img, FontKind::Info, size, x, y1, &line1.join(" "), white, 'l', 'm');
+        let t = line1.join(" ");
+        text::draw_anchored(img, FontKind::Info, size, x, y1, &t, white, 'l', 'm');
+        if one_line {
+            cxp += text::width(FontKind::Info, size, &t) + 6.0 * s;
+        }
     }
     let set_part: Vec<&str> = [card.set_code.trim(), card.language.trim()].into_iter().filter(|t| !t.is_empty()).collect();
-    let mut cxp = x;
     if !set_part.is_empty() {
         let t = set_part.join(" • ");
         text::draw_anchored(img, FontKind::Info, size, cxp, y2, &t, white, 'l', 'm');
@@ -1307,8 +1450,8 @@ fn info(cx: &Ctx, img: &mut Img) {
     }
     if !card.copyright.trim().is_empty() {
         let has_box = (!card.is_planeswalker() && !(card.power.trim().is_empty() && card.toughness.trim().is_empty())) || (card.is_planeswalker() && !card.loyalty.trim().is_empty());
-        let yc = if has_box { 511.0 } else { 499.0 + 5.0 } * s;
-        text::draw_anchored(img, FontKind::Info, size, 351.0 * s, yc, card.copyright.trim(), white, 'r', 'm');
+        let yc = if has_box && !one_line { y_box * s } else { y2 };
+        text::draw_anchored(img, FontKind::Info, size, right * s, yc, card.copyright.trim(), white, 'r', 'm');
     }
 }
 
@@ -1342,6 +1485,14 @@ pub fn render(card: &Card, opts: &Opts) -> Rendered {
         render_designation(&mut cx, &mut img);
     } else if card.frame == "saga" {
         render_saga(&mut cx, &mut img);
+    } else if card.frame == "class" || card.frame == "case" {
+        render_levels(&mut cx, &mut img);
+    } else if card.frame == "battle" {
+        render_battle(&mut cx, &mut img);
+    } else if card.frame == "split" || card.frame == "room" {
+        render_split(&mut cx, &mut img);
+    } else if card.frame == "aftermath" {
+        render_aftermath(&mut cx, &mut img);
     } else if card.frame == "dungeon" {
         render_dungeon(&mut cx, &mut img);
     } else if card.token {
@@ -1351,7 +1502,8 @@ pub fn render(card: &Card, opts: &Opts) -> Rendered {
     } else {
         render_normal(&mut cx, &mut img);
     }
-    if !card.full_image {
+    // sideways looks draw their info line on their own canvas
+    if !card.full_image && !crate::model::sideways(&card.frame) {
         info(&cx, &mut img);
     }
     let ratio = cx.ratio;
@@ -1586,9 +1738,15 @@ fn saga_fit(card: &Card, s: f32) -> SagaFit {
 }
 
 fn saga_frame(cx: &Ctx) -> Arc<Img> {
+    vertical_frame(cx, S_PANEL)
+}
+
+/// The tall-art frame of Sagas (text panel on the left) and Classes / Cases (on the right),
+/// made from the normal frame: its parchment becomes the panel, its type bar moves down.
+fn vertical_frame(cx: &Ctx, panel: BoxF) -> Arc<Img> {
     let f = frame_layers(cx, &normal_folder(cx), "card.jpg", true);
     let (w, h, s) = (cx.w, cx.h, cx.s);
-    let key = format!("saga|{}|{}|{}|{}|{}|{w}x{h}", cx.card.color, cx.card.color2, cx.card.land, cx.card.inverted, cx.card.skin);
+    let key = format!("vert|{}|{}|{}|{}|{}|{}|{w}x{h}", panel.0, cx.card.color, cx.card.color2, cx.card.land, cx.card.inverted, cx.card.skin);
     cached_layer(key, || {
         let mut out = (*f).clone();
         let px = |x: f32, y: f32| {
@@ -1596,11 +1754,11 @@ fn saga_frame(cx: &Ctx) -> Arc<Img> {
             let i = (((y * s) as u32 * f.width() + (x * s) as u32) * 4) as usize;
             [d[i], d[i + 1], d[i + 2], 255]
         };
-        // body: frame-colored background, parchment text panel on the left
+        // body: frame-colored background, parchment text panel
         let (bl, bt, bw, bh) = (S_PANEL.0, S_PANEL.1, S_ART.0 + S_ART.2 - S_PANEL.0, S_PANEL.3);
         gfx::fill_rect(&mut out, bl * s, bt * s, bw * s, (bh + 1.0) * s, px(26.0, 200.0));
         let paper = gfx::crop(&f, (33.0 * s) as u32, (330.0 * s) as u32, (300.0 * s) as u32, (148.0 * s) as u32);
-        let (pl, pt_, pw, ph) = S_PANEL;
+        let (pl, pt_, pw, ph) = panel;
         let panel = gfx::resize(&paper, (pw * s).round() as u32, (ph * s).round() as u32);
         gfx::over(&mut out, &panel, r(pl * s), r(pt_ * s));
         // type bar moved to the bottom
@@ -1634,7 +1792,7 @@ fn render_saga(cx: &mut Ctx, img: &mut Img) {
     let frame = saga_frame(cx);
     if cx.card.borderless {
         art(cx, img, FULL_ART, None);
-        keep_parts(cx, img, &frame, "saga", &[(20.0, 22.0, 335.0, 36.0), S_PANEL, (20.0, 449.0, 335.0, 35.0)]);
+        keep_parts_text(cx, img, &frame, "saga", &[(20.0, 22.0, 335.0, 36.0), S_PANEL, (20.0, 449.0, 335.0, 35.0)], Some(S_PANEL));
     } else {
         gfx::over(img, &frame, 0, 0);
         art(cx, img, S_ART, None);
@@ -1686,6 +1844,268 @@ fn render_saga(cx: &mut Ctx, img: &mut Img) {
     let tex = bar_texture(&frame, s, (60.0, 30.0, 300.0, 50.0));
     original_name(cx, img, N_ORIG_Y, 29.0, 316.0, Some(tex));
     pt(cx, img);
+}
+
+// ---- Class and Case ---------------------------------------------------------------------
+// Tall art on the left, text on the right in sections; each later section opens with a banner
+// ("{1}{G}: | LEVEL 2" on Classes, "TO SOLVE" / "SOLVED" on Cases).
+const C_PANEL: BoxF = (188.0, 57.0, 158.0, 392.0);
+const C_ART: BoxF = (29.0, 57.0, 156.0, 392.0);
+const C_BANNER: f32 = 18.0;
+
+/// One section of a Class or Case: its banner (cost, label) and its text.
+#[derive(Debug, PartialEq)]
+pub struct Level {
+    pub head: Option<(String, String)>,
+    pub text: String,
+}
+
+fn after_dash(t: &str) -> Option<&str> {
+    ["\u{2014}", " - ", "\u{2013}"].iter().find_map(|d| t.split_once(d)).map(|(_, b)| b.trim())
+}
+
+/// Split Class text at "{cost}: Level N" lines, Case text at "To solve —" and "Solved —".
+pub fn level_parts(frame: &str, rules: &str) -> Vec<Level> {
+    let mut out = vec![Level { head: None, text: String::new() }];
+    for line in rules.lines() {
+        let t = line.trim();
+        let low = t.to_lowercase();
+        let mut head: Option<((String, String), String)> = None;
+        if frame == "case" {
+            if low.starts_with("to solve") {
+                head = Some((("".into(), "TO SOLVE".into()), after_dash(t).unwrap_or(t.trim_start_matches(|c: char| c.is_alphabetic() || c == ' ')).to_string()));
+            } else if low.starts_with("solved") {
+                head = Some((("".into(), "SOLVED".into()), after_dash(t).unwrap_or(&t[6..]).trim().to_string()));
+            }
+        } else if let Some(i) = t.rfind(':') {
+            let after = t[i + 1..].trim();
+            let al = after.to_lowercase();
+            if let Some(n) = al.strip_prefix("level").map(str::trim) {
+                if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                    head = Some(((t[..i].trim().to_string(), format!("LEVEL {n}")), String::new()));
+                }
+            }
+        }
+        match head {
+            Some((h, rest)) => out.push(Level { head: Some(h), text: rest }),
+            None => {
+                let cur = out.last_mut().unwrap();
+                if !cur.text.is_empty() {
+                    cur.text.push('\n');
+                }
+                cur.text.push_str(t);
+            }
+        }
+    }
+    if out.len() > 1 && out[0].text.trim().is_empty() {
+        out.remove(0);
+    }
+    out
+}
+
+struct LevelFit {
+    size: f32,
+    secs: Vec<(Option<(String, String)>, Vec<text::Line>)>,
+}
+
+fn level_fit(card: &Card, s: f32) -> LevelFit {
+    let parts = level_parts(&card.frame, &card.rules_text);
+    let runs: Vec<(Option<(String, String)>, Vec<Run>)> = parts.into_iter().map(|p| (p.head, text::tokenize(&p.text, &card.name, card.auto_italic_reminder, false))).collect();
+    let tw = (C_PANEL.2 - 10.0) * s;
+    let start = nz(card.text_size, 12.0) * PT_TO_PX * s;
+    let measure = |size: f32| {
+        let secs: Vec<(Option<(String, String)>, Vec<text::Line>)> = runs.iter().map(|(h, r)| (h.clone(), text::layout(r, tw, size))).collect();
+        let total: f32 = secs.iter().map(|(h, l)| text::total_height(l) + S_PAD * 2.0 * s + if h.is_some() { C_BANNER * s } else { 0.0 }).sum();
+        (total, secs)
+    };
+    let avail = (C_PANEL.3 - 4.0 - banner_room(card)) * s;
+    let mut size = start;
+    if measure(start).0 > avail {
+        let (mut lo, mut hi) = (5.0 * s, start);
+        for _ in 0..14 {
+            let mid = (lo + hi) / 2.0;
+            if measure(mid).0 <= avail { lo = mid } else { hi = mid }
+        }
+        size = lo;
+    }
+    LevelFit { size, secs: measure(size).1 }
+}
+
+fn render_levels(cx: &mut Ctx, img: &mut Img) {
+    let s = cx.s;
+    let frame = vertical_frame(cx, C_PANEL);
+    if cx.card.borderless {
+        art(cx, img, FULL_ART, None);
+        keep_parts_text(cx, img, &frame, "class", &[(20.0, 22.0, 335.0, 36.0), C_PANEL, (20.0, 449.0, 335.0, 35.0)], Some(C_PANEL));
+    } else {
+        gfx::over(img, &frame, 0, 0);
+        art(cx, img, C_ART, None);
+        let (al, at, aw, ah) = C_ART;
+        gfx::stroke_polyline(img, &[(al * s, at * s), ((al + aw) * s, at * s), ((al + aw) * s, (at + ah) * s), (al * s, (at + ah) * s)], 1.6 * s, [0, 0, 0, 200], true);
+    }
+    let (pl, pt_, pw, ph) = C_PANEL;
+    gfx::stroke_polyline(img, &[(pl * s, pt_ * s), ((pl + pw) * s, pt_ * s), ((pl + pw) * s, (pt_ + ph) * s), (pl * s, (pt_ + ph) * s)], 1.6 * s, [0, 0, 0, 200], true);
+    if cx.card.legendary {
+        if let Some(c) = crown(cx) {
+            gfx::over(img, &c, 0, 0);
+        }
+    }
+    let cw = cost(cx, img, N_COST.0, N_COST.1, N_COST.2);
+    title(cx, img, N_NAME, cw, 341.0);
+    let rw = rarity(cx, img, N_RARITY.0, S_RARITY_TOP, N_RARITY.2);
+    type_line(cx, img, S_TYPE, rw);
+    let fit = level_fit(cx.card, s);
+    let start = nz(cx.card.text_size, 12.0) * PT_TO_PX * s;
+    cx.ratio = cx.ratio.min(fit.size / start);
+    let mut y = (pt_ + 2.0 + banner_room(cx.card)) * s;
+    let bottom = (pt_ + ph - 1.0) * s;
+    let need: Vec<f32> = fit.secs.iter().map(|(_, l)| text::total_height(l) + S_PAD * 2.0 * s).collect();
+    let banners = fit.secs.iter().filter(|(h, _)| h.is_some()).count() as f32 * C_BANNER * s;
+    let extra = if fit.secs.is_empty() { 0.0 } else { ((bottom - y - banners - need.iter().sum::<f32>()) / fit.secs.len() as f32).max(0.0) };
+    let bar = bar_texture(&frame, s, (60.0, 30.0, 300.0, 50.0));
+    for (k, ((head, lines), n)) in fit.secs.iter().zip(need.iter()).enumerate() {
+        let hh = n + extra;
+        let sec_top = y;
+        let sec_h = hh + if head.is_some() { C_BANNER * s } else { 0.0 };
+        // striations: each later section a little darker
+        if k > 0 {
+            let a = (14 * k).min(42) as u8;
+            gfx::fill_rect(img, (pl + 0.8) * s, sec_top, (pw - 1.6) * s, sec_h.min(bottom - sec_top), [60, 40, 20, a]);
+        }
+        if let Some((cst, label)) = head {
+            let (bw, bh) = (((pw - 2.0) * s).round() as u32, (C_BANNER * s).round() as u32);
+            let band = gfx::resize(&bar, bw.max(1), bh.max(1));
+            gfx::over(img, &band, r((pl + 1.0) * s), r(y));
+            let (x0, x1) = ((pl + 1.0) * s, (pl + pw - 1.0) * s);
+            gfx::stroke_polyline(img, &[(x0, y), (x1, y), (x1, y + bh as f32), (x0, y + bh as f32)], 1.2 * s, [0, 0, 0, 220], true);
+            let cy = y / s + C_BANNER / 2.0;
+            if !cst.is_empty() {
+                let codes = symbols::parse_cost(cst);
+                let sym = 12.5;
+                let wsym = codes.len() as f32 * (sym * 1.08) + 4.0;
+                cost_of(cx, img, cst, pl + 6.0 + wsym, cy - C_BANNER / 2.0, C_BANNER, sym);
+                text::draw_anchored(img, FontKind::Name, 11.0 * PT_TO_PX * s, (pl + 6.0 + wsym + 1.5) * s, cy * s + 0.5 * s, ":", cx.ink, 'l', 'm');
+            }
+            let size = text::fit_single_line(label, FontKind::SmallCaps, (pw - 50.0) * s, 11.0 * PT_TO_PX * s, 4.0);
+            text::draw_anchored(img, FontKind::SmallCaps, size, (pl + pw - 6.0) * s, cy * s + 0.5 * s, label, cx.ink, 'r', 'm');
+            y += bh as f32;
+        }
+        text::draw_lines_ink(img, lines, (pl + 5.0) * s, y, (pw - 10.0) * s, hh, fit.size, false, cx.text_ink);
+        y += hh;
+    }
+    let tex = bar_texture(&frame, s, (60.0, 30.0, 300.0, 50.0));
+    original_name(cx, img, N_ORIG_Y, 29.0, 316.0, Some(tex));
+    pt(cx, img);
+}
+
+// ---- sideways cards: Battle, Split, Room, Aftermath -----------------------------------------
+// Drawn on a landscape canvas (523 × 375 units) and turned onto the portrait card.
+const B_ART: BoxF = (41.0, 15.0, 467.0, 345.0);
+const B_NAME: BoxF = (67.0, 21.0, 0.0, 22.0);
+const B_COST: (f32, f32, f32) = (484.0, 20.0, 23.0);
+const B_TYPE: BoxF = (67.0, 219.0, 400.0, 22.0);
+const B_RARITY: (f32, f32, f32) = (485.0, 220.0, 22.0);
+const B_TEXT: BoxF = (69.0, 254.0, 398.0, 100.0);
+const B_DEF: BoxF = (459.0, 322.0, 64.0, 52.0);
+
+/// A context for a landscape canvas at scale `s`.
+fn landscape<'a>(cx: &Ctx<'a>, card: &'a Card, s: f32) -> Ctx<'a> {
+    Ctx { card, s, w: (BASE_H * s).round() as u32, h: (BASE_W * s).round() as u32, opts: cx.opts, ratio: 1.0, ink: cx.ink, name_ink: cx.name_ink, text_ink: cx.text_ink }
+}
+
+/// The Battle layout on its landscape canvas. `defense` draws the shield (Aftermath tops don't).
+fn battle_canvas(cx: &mut Ctx, defense: bool) -> Img {
+    let s = cx.s;
+    let mut img = gfx::filled(cx.w, cx.h, [0, 0, 0, 255]);
+    art(cx, &mut img, if cx.card.borderless { (0.0, 0.0, BASE_H, BASE_W) } else { B_ART }, None);
+    let frame = frame_layers(cx, "battle", "card.png", false);
+    let keep = text_keep(cx.card);
+    if keep < 1.0 {
+        let mut f = (*frame).clone();
+        gfx::fade_rect(&mut f, 61.0 * s, 247.0 * s, 425.0 * s, 111.0 * s, keep);
+        gfx::over(&mut img, &f, 0, 0);
+    } else {
+        gfx::over(&mut img, &frame, 0, 0);
+    }
+    let cw = cost(cx, &mut img, B_COST.0, B_COST.1, B_COST.2);
+    title(cx, &mut img, B_NAME, cw, B_COST.0 - 3.0);
+    let rw = rarity(cx, &mut img, B_RARITY.0, B_RARITY.1, B_RARITY.2);
+    type_line(cx, &mut img, B_TYPE, rw);
+    let def = cx.card.loyalty.trim().to_string();
+    let text = if defense && !def.is_empty() { (B_TEXT.0, B_TEXT.1, B_TEXT.2 - 22.0, B_TEXT.3) } else { B_TEXT };
+    text_box(cx, &mut img, text);
+    if defense && !def.is_empty() {
+        let (dl, dt, dw, dh) = B_DEF;
+        let d = assets::scaled("battle/defense.png", (dw * s).round() as u32, (dh * s).round() as u32);
+        gfx::over(&mut img, &d, r(dl * s), r(dt * s));
+        let size = text::fit_single_line(&def, FontKind::Name, 26.0 * s, 15.0 * PT_TO_PX * s, 4.0);
+        text::draw_anchored(&mut img, FontKind::Name, size, (dl + dw / 2.0 + 0.5) * s, (dt + dh / 2.0 + 1.5) * s, &def, [255, 255, 255, 255], 'm', 'm');
+    }
+    info_at(cx, &mut img, 46.0, 367.5, 367.5, if defense && !def.is_empty() { 452.0 } else { 505.0 }, 367.5);
+    img
+}
+
+fn render_battle(cx: &mut Ctx, img: &mut Img) {
+    let card = cx.card;
+    let mut lc = landscape(cx, card, cx.s);
+    let canvas = battle_canvas(&mut lc, true);
+    cx.ratio = cx.ratio.min(lc.ratio);
+    gfx::over(img, &gfx::rotate_ccw(&canvas), 0, 0);
+}
+
+/// The first half of a two-part card as a card of its own.
+fn first_card(card: &Card) -> Card {
+    let mut c = card.clone();
+    c.frame = "normal".into();
+    c.half = Default::default();
+    c.transform_icon.clear();
+    c
+}
+
+/// Split cards and Rooms: two half cards side by side, read sideways.
+fn render_split(cx: &mut Ctx, img: &mut Img) {
+    let s = cx.s;
+    let (lw, lh) = ((BASE_H * s).round() as u32, (BASE_W * s).round() as u32);
+    let mut canvas = gfx::filled(lw, lh, [0, 0, 0, 255]);
+    let mut a = first_card(cx.card);
+    let mut b = half_card(cx.card);
+    if cx.card.frame == "room" {
+        for c in [&mut a, &mut b] {
+            if c.type_line.trim().is_empty() {
+                c.type_line = "Enchantment \u{2014} Room".into();
+            }
+        }
+    }
+    let sub = Opts { scale: s * BASE_W / BASE_H, corners: Corners::Square, bleed_px: 0, ..cx.opts.clone() };
+    let gap = (2.0 * s).round() as u32;
+    let half_w = (lw - gap) / 2;
+    for (i, c) in [a, b].iter().enumerate() {
+        let rr = render(c, &sub);
+        cx.ratio = cx.ratio.min(rr.text_ratio);
+        let im = gfx::resize(&rr.img, half_w, lh);
+        gfx::over(&mut canvas, &im, (i as u32 * (half_w + gap)) as i32, 0);
+    }
+    gfx::over(img, &gfx::rotate_ccw(&canvas), 0, 0);
+}
+
+/// Aftermath: the first half on top as usual, the second half below, read sideways.
+fn render_aftermath(cx: &mut Ctx, img: &mut Img) {
+    let s = cx.s;
+    let (w, h) = (cx.w, cx.h);
+    let top_h = h / 2;
+    let sub_s = s * BASE_W / BASE_H;
+    let mut a = first_card(cx.card);
+    a.loyalty.clear();
+    let mut lc = landscape(cx, &a, sub_s);
+    let top = battle_canvas(&mut lc, false);
+    cx.ratio = cx.ratio.min(lc.ratio);
+    gfx::over(img, &gfx::resize(&top, w, top_h), 0, 0);
+    let b = half_card(cx.card);
+    let sub = Opts { scale: sub_s, corners: Corners::Square, bleed_px: 0, ..cx.opts.clone() };
+    let rr = render(&b, &sub);
+    cx.ratio = cx.ratio.min(rr.text_ratio);
+    let bottom = gfx::rotate_ccw(&rr.img);
+    gfx::over(img, &gfx::resize(&bottom, w, h - top_h), 0, top_h as i32);
 }
 
 /// A dungeon room: name, effect and the rooms it leads to.
@@ -2018,4 +2438,37 @@ fn rounded_points(x: f32, y: f32, w: f32, h: f32, rad: f32) -> Vec<(f32, f32)> {
         }
     }
     pts
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::*;
+
+    #[test]
+    fn class_levels() {
+        let l = level_parts("class", "Level one text.\n{1}{G}: Level 2\nSecond.\n{3}{G}: Level 3\nThird.");
+        assert_eq!(l.len(), 3);
+        assert!(l[0].head.is_none());
+        assert_eq!(l[1].head.as_ref().unwrap().1, "LEVEL 2");
+        assert_eq!(l[2].text.trim(), "Third.");
+    }
+
+    #[test]
+    fn case_parts() {
+        let l = level_parts("case", "When this enters, do it.\nTo solve — You control seven lands.\nSolved — Draw a card.");
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[1].head.as_ref().unwrap().1, "TO SOLVE");
+        assert_eq!(l[2].head.as_ref().unwrap().1, "SOLVED");
+    }
+
+    #[test]
+    fn rotate() {
+        let mut img = crate::gfx::Img::new(3, 2).unwrap();
+        img.data_mut()[0..4].copy_from_slice(&[255, 0, 0, 255]); // (0,0)
+        let r = crate::gfx::rotate_ccw(&img);
+        assert_eq!((r.width(), r.height()), (2, 3));
+        // (0,0) lands at (0, w-1) = (0,2)
+        let i = (2 * 2) * 4;
+        assert_eq!(&r.data()[i..i + 4], &[255, 0, 0, 255]);
+    }
 }

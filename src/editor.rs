@@ -73,6 +73,8 @@ enum Action {
     DeletePreset(String),
     SymbolMaker,
     Prints,
+    HalfArt,
+    RemoveHalfArt,
 }
 
 /// What the "Back side" section needs to know about the other cards.
@@ -544,8 +546,8 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
                 });
             });
             ui.add_space(8.0);
-            if c.is_planeswalker() {
-                field(ui, "Loyalty", |ui| {
+            if c.is_planeswalker() || c.frame == "battle" {
+                field(ui, if c.frame == "battle" { "Defense" } else { "Loyalty" }, |ui| {
                     short(ui, &mut c.loyalty, 50.0);
                 });
             } else {
@@ -595,18 +597,31 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
         |ui| {
             // look: one row of segmented buttons
             // look: one row of equal buttons that always fits the panel
-            let looks = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon"), ("designation", "Monarch")];
+            let looks = [("normal", "Normal"), ("planeswalker", "Planeswalker"), ("saga", "Saga"), ("dungeon", "Dungeon")];
+            let other = OTHER_LOOKS.iter().find(|(k, _)| *k == c.frame);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // widths follow the label lengths, so "Planeswalker" gets the room it needs
-                let total = ui.available_width() - 4.0 * (looks.len() as f32 - 1.0) - 1.0;
-                let weight: f32 = looks.iter().map(|(_, t)| t.len() as f32 + 5.0).sum();
+                let more = "Other looks ##".len() as f32 + 5.0;
+                let total = ui.available_width() - 4.0 * looks.len() as f32 - 1.0;
+                let weight: f32 = looks.iter().map(|(_, t)| t.len() as f32 + 5.0).sum::<f32>() + more;
                 for (v, t) in looks {
                     let w = (total * (t.len() as f32 + 5.0) / weight).floor();
                     if ui.add_sized([w, 28.0], egui::Button::new(t).truncate().selected(c.frame == v)).on_hover_text(t).clicked() {
                         c.frame = v.into();
                     }
                 }
+                let w = (total * more / weight).floor();
+                let label = other.map(|(_, n)| format!("{n} \u{23f7}")).unwrap_or_else(|| "Other looks \u{23f7}".into());
+                let r = ui.add_sized([w, 28.0], egui::Button::new(label).truncate().selected(other.is_some())).on_hover_text("Monarch, Class, Case, Adventure, Omen, Battle, Split, Room, Aftermath");
+                egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+                    ui.set_min_width(200.0);
+                    for (k, n) in OTHER_LOOKS {
+                        if ui.selectable_label(c.frame == *k, *n).clicked() {
+                            c.frame = k.to_string();
+                        }
+                    }
+                });
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -663,10 +678,87 @@ fn card_tab(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<A
                 chip(ui, &mut c.inverted, "Back-face colors", sup.inverted, "Darker frame with white text, like the back of transforming cards");
                 chip(ui, &mut c.big_symbol, "Big mana symbol", sup.big_symbol, "A large mana symbol in the text box, like basic lands");
             });
+            if c.borderless {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("See-through text box");
+                    let mut pct = (c.text_see_through * 100.0).round();
+                    if ui.add(egui::Slider::new(&mut pct, 0.0..=70.0).suffix(" %").step_by(5.0)).on_hover_text("Lets the art show through the rules text box. Keep it low on busy art so the text stays readable.").changed() {
+                        c.text_see_through = pct / 100.0;
+                    }
+                });
+            }
         },
     );
     back_side(ui, c, actions, backs);
     card_text(ui, st, c, actions, &backs.words);
+    if model::two_part(&c.frame) {
+        second_half(ui, c, actions);
+    }
+}
+
+/// Looks reached through the "Other looks" menu.
+pub const OTHER_LOOKS: &[(&str, &str)] = &[
+    ("designation", "Monarch"),
+    ("class", "Class"),
+    ("case", "Case"),
+    ("adventure", "Adventure"),
+    ("omen", "Omen"),
+    ("battle", "Battle"),
+    ("split", "Split"),
+    ("room", "Room"),
+    ("aftermath", "Aftermath"),
+];
+
+fn second_half(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>) {
+    let title = match c.frame.as_str() {
+        "adventure" => "Adventure spell",
+        "omen" => "Omen spell",
+        "room" => "Second door",
+        "aftermath" => "Aftermath half",
+        _ => "Second half",
+    };
+    let frame = c.frame.clone();
+    section(ui, title, |ui| {
+        let h = &mut c.half;
+        egui::Grid::new("half").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Name");
+            ui.add(TextEdit::singleline(&mut h.name).desired_width(220.0));
+            ui.end_row();
+            ui.label("Mana cost");
+            ui.add(TextEdit::singleline(&mut h.cost).desired_width(120.0).hint_text("{1}{R}"));
+            ui.end_row();
+            ui.label("Type");
+            let hint_t = match frame.as_str() {
+                "adventure" => "Instant \u{2014} Adventure",
+                "omen" => "Sorcery \u{2014} Omen",
+                "room" => "Enchantment \u{2014} Room",
+                _ => "Same as the main half",
+            };
+            ui.add(TextEdit::singleline(&mut h.type_line).desired_width(220.0).hint_text(hint_t));
+            ui.end_row();
+            ui.label("Color");
+            color_choice(ui, "halfcol", &mut h.color, true).on_hover_text("(none) uses the card's color");
+            ui.end_row();
+            if matches!(frame.as_str(), "split" | "room" | "aftermath") {
+                ui.label("Art");
+                ui.horizontal(|ui| {
+                    let name = if h.art_path.is_empty() { "Same as the main half".to_string() } else { std::path::Path::new(&h.art_path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() };
+                    ui.label(RichText::new(name).weak());
+                    if ui.small_button("Choose…").clicked() {
+                        actions.push(Action::HalfArt);
+                    }
+                    if !h.art_path.is_empty() && ui.small_button("Remove").clicked() {
+                        actions.push(Action::RemoveHalfArt);
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Rules text").strong());
+        ui.add(TextEdit::multiline(&mut h.rules).desired_rows(4).desired_width(ui.available_width()));
+    });
 }
 
 fn back_side(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>, backs: &BackInfo) {
@@ -737,11 +829,16 @@ fn card_text(ui: &mut Ui, st: &mut EditorState, c: &mut Card, actions: &mut Vec<
             ui.label(RichText::new(match c.frame.as_str() {
                 "saga" => "Chapters",
                 "dungeon" => "Rooms",
+                "class" => "Levels",
+                "adventure" | "omen" | "split" | "room" | "aftermath" => "Rules text (main half)",
                 _ => "Rules text",
             }).strong());
             match c.frame.as_str() {
                 "saga" => hint(ui, "One chapter per line: \u{201c}I \u{2014} text\u{201d}, \u{201c}II, III \u{2014} text\u{201d}. A line in (parentheses) before the chapters is the reminder text; leave it out to get the standard one."),
                 "dungeon" => hint(ui, "One room per line: \u{201c}Room name \u{2014} effect (Leads to: Next room, Other room)\u{201d}. Without \u{201c}Leads to\u{201d}, an empty line starts the next floor and rooms connect to the ones below them."),
+                "class" => hint(ui, "Level 1 text first. Start each next level with a line like \u{201c}{1}{G}: Level 2\u{201d}, then that level's text."),
+                "case" => hint(ui, "The case's ability first, then \u{201c}To solve \u{2014} condition\u{201d} and \u{201c}Solved \u{2014} ability\u{201d}."),
+                "battle" => hint(ui, "Put the defense in the Defense field. Use the Back side section for the card it turns into."),
                 _ => {}
             }
             let r = ui.add(TextEdit::multiline(&mut c.rules_text).id(Field::Rules.id()).desired_rows(7).desired_width(ui.available_width()));
@@ -1082,6 +1179,21 @@ fn insert_symbol(app: &mut App, ctx: &egui::Context, id: &str, sym: &str) {
 fn run(app: &mut App, ctx: &egui::Context, id: &str, a: Action) {
     match a {
         Action::LoadArt => load_art_dialog(app, id),
+        Action::HalfArt => {
+            if let Some(p) = rfd::FileDialog::new().set_title("Choose art for the second half").add_filter("Images", &crate::util::IMAGE_EXT).pick_file() {
+                let stored = app.project.import_art(&p);
+                if let Some(i) = app.idx(id) {
+                    app.project.cards[i].half.art_path = stored;
+                    app.changed();
+                }
+            }
+        }
+        Action::RemoveHalfArt => {
+            if let Some(i) = app.idx(id) {
+                app.project.cards[i].half.art_path.clear();
+                app.changed();
+            }
+        }
         Action::PasteArt => paste_art(app, id),
         Action::DownloadArt => app.download_original_art(id),
         Action::Crop => dialogs::open_crop_for(app, id),
@@ -1174,6 +1286,10 @@ pub fn set_back(app: &mut App, id: &str, back: &str) {
 // ---- drag / zoom the art on the preview ------------------------------------------------------
 pub fn preview_interaction(app: &mut App, ui: &mut Ui, i: usize, rect: egui::Rect, resp: &egui::Response) {
     let c = &app.project.cards[i];
+    if model::sideways(&c.frame) {
+        // the art sits rotated on these; the crop dialog still works
+        return;
+    }
     let k = rect.width() / BASE_W;
     let (l, t, w, h) = render::art_box(c);
     let art = egui::Rect::from_min_size(rect.min + egui::vec2(l * k, t * k), egui::vec2(w * k, h * k));

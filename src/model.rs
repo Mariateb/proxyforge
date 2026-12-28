@@ -50,6 +50,41 @@ pub struct Ability {
     pub text: String,
 }
 
+/// The other half of a two-part card: the Adventure or Omen spell, the right half of a
+/// Split card, the second door of a Room, the bottom half of an Aftermath card.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Half {
+    pub name: String,
+    pub cost: String,
+    pub type_line: String,
+    pub rules: String,
+    /// frame color code ("" = the card's own color)
+    pub color: String,
+    /// its own picture ("" = the card's art)
+    pub art_path: String,
+}
+
+impl Half {
+    pub fn is_empty(&self) -> bool {
+        *self == Half::default()
+    }
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Looks that hold two cards in one (they use [`Card::half`]).
+pub fn two_part(frame: &str) -> bool {
+    matches!(frame, "adventure" | "omen" | "split" | "room" | "aftermath")
+}
+
+/// Looks printed sideways on the card.
+pub fn sideways(frame: &str) -> bool {
+    matches!(frame, "battle" | "split" | "room" | "aftermath")
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Crop {
@@ -125,6 +160,12 @@ pub struct Card {
     pub deck: String,
     /// Group in the card list ("" = none). Imported decklists fill it from their section titles.
     pub category: String,
+    /// The second half of Adventure, Omen, Split, Room and Aftermath cards.
+    #[serde(skip_serializing_if = "Half::is_empty")]
+    pub half: Half,
+    /// Borderless cards: how see-through the text box is (0 = solid, up to 0.7).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub text_see_through: f32,
     /// Alternate frame art for the Normal look ("" = standard): praetor, snow, classic, paradox.
     pub skin: String,
     /// Art adjustments, -1..1 (0 = unchanged).
@@ -193,6 +234,8 @@ impl Default for Card {
             transform_icon: String::new(),
             deck: String::new(),
             category: String::new(),
+            half: Half::default(),
+            text_see_through: 0.0,
             skin: String::new(),
             art_brightness: 0.0,
             art_contrast: 0.0,
@@ -516,4 +559,42 @@ pub fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
 pub fn config_dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
     home.join(".proxyforge")
+}
+
+/// The colors a mana cost asks for, in WUBRG order ("{1}{U/R}" gives U and R).
+pub fn colors_of_cost(cost: &str) -> Vec<String> {
+    ["W", "U", "B", "R", "G"]
+        .iter()
+        .filter(|x| {
+            cost.split('{').skip(1).any(|sym| {
+                let sym = sym.split('}').next().unwrap_or("");
+                sym.split('/').any(|p| p == **x)
+            })
+        })
+        .map(|x| x.to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+
+    #[test]
+    fn empty_half_is_not_saved() {
+        let c = Card::default();
+        let j = serde_json::to_string(&c).unwrap();
+        assert!(!j.contains("\"half\""));
+        assert!(!j.contains("text_see_through"));
+        let mut c2 = c.clone();
+        c2.half.name = "Stomp".into();
+        let j2 = serde_json::to_string(&c2).unwrap();
+        let back: Card = serde_json::from_str(&j2).unwrap();
+        assert_eq!(back.half.name, "Stomp");
+    }
+
+    #[test]
+    fn cost_colors() {
+        assert_eq!(colors_of_cost("{1}{U/R}{R}"), vec!["U", "R"]);
+        assert!(colors_of_cost("{3}").is_empty());
+    }
 }

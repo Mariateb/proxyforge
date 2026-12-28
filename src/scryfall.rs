@@ -565,6 +565,64 @@ pub fn to_card(sc: &Value, english: Option<&Value>, replace_name: bool, face_ind
     } else if en_type.contains("Saga") && c.frame == "normal" {
         c.frame = "saga".into();
     }
+    // one-image cards with two parts, and the other new layouts
+    let en_face0 = face_obj(en, 0);
+    let en_face1 = face_obj(en, 1);
+    let t1 = en_face1["type_line"].as_str().unwrap_or("");
+    let kind = match layout {
+        "class" => Some("class"),
+        "case" => Some("case"),
+        "adventure" if t1.contains("Omen") => Some("omen"),
+        "adventure" => Some("adventure"),
+        "split" if s(&en_face0["type_line"]).contains("Room") => Some("room"),
+        "split" if s(&en_face1["oracle_text"]).starts_with("Aftermath") => Some("aftermath"),
+        "split" => Some("split"),
+        "flip" => None,
+        _ if en_type.contains("Battle") => Some("battle"),
+        _ if en_type.contains("Class") && c.frame == "normal" => Some("class"),
+        _ if en_type.contains("Case") && en_type.contains("Enchantment") && c.frame == "normal" => Some("case"),
+        _ => None,
+    };
+    if let Some(k) = kind {
+        c.frame = k.into();
+        if k == "battle" {
+            c.loyalty = s(&face["defense"]);
+        }
+        if crate::model::two_part(k) && faces(sc).len() == 1 {
+            let f1 = face_obj(sc, 1);
+            let mut half = crate::model::Half::default();
+            half.name = f1["printed_name"].as_str().map(String::from).unwrap_or_else(|| s(&f1["name"]));
+            half.cost = s(&f1["mana_cost"]);
+            half.type_line = f1["printed_type_line"].as_str().map(String::from).unwrap_or_else(|| s(&f1["type_line"]));
+            let mut ht = f1["printed_text"].as_str().map(String::from).unwrap_or_else(|| s(&f1["oracle_text"]));
+            if replace_name && !half.name.is_empty() {
+                ht = ht.replace(&half.name, "~");
+            }
+            half.rules = ht;
+            // the half's own color when it differs from the card's
+            let hc = if f1.get("colors").is_some() { wubrg(&f1["colors"]) } else { crate::model::colors_of_cost(&half.cost) };
+            let col = match hc.len() {
+                0 => String::new(),
+                1 => hc[0].clone(),
+                _ => "M".into(),
+            };
+            // split halves each show their own color; the main half follows its own cost
+            if matches!(k, "split" | "room" | "aftermath") {
+                let mc = crate::model::colors_of_cost(&c.mana_cost);
+                if mc.len() == 1 {
+                    c.color = mc[0].clone();
+                    c.color2.clear();
+                } else if mc.len() > 1 {
+                    c.color = "M".into();
+                    c.color2.clear();
+                }
+            }
+            if col != c.color {
+                half.color = col;
+            }
+            c.half = half;
+        }
+    }
     if sc["border_color"].as_str() == Some("borderless") {
         c.borderless = true;
     }
@@ -585,4 +643,55 @@ fn replace_word(text: &str, word: &str, with: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn card(layout: &str, f0: Value, f1: Value) -> Value {
+        json!({"layout": layout, "set": "tst", "rarity": "rare", "lang": "en", "colors": [], "card_faces": [f0, f1], "image_uris": {"normal": "x"}})
+    }
+
+    #[test]
+    fn adventure_and_omen() {
+        let c = to_card(&card("adventure",
+            json!({"name": "Bonecrusher Giant", "mana_cost": "{2}{R}", "type_line": "Creature — Giant", "oracle_text": "Whenever ~ becomes the target...", "power": "4", "toughness": "3", "colors": ["R"]}),
+            json!({"name": "Stomp", "mana_cost": "{1}{R}", "type_line": "Instant — Adventure", "oracle_text": "Stomp deals 2 damage to any target.", "colors": ["R"]})), None, true, 0);
+        assert_eq!(c.frame, "adventure");
+        assert_eq!(c.half.name, "Stomp");
+        assert_eq!(c.half.rules, "~ deals 2 damage to any target.");
+        assert_eq!(c.half.color, "");
+        let o = to_card(&card("adventure",
+            json!({"name": "Dragon", "mana_cost": "{4}{G}{U}", "type_line": "Creature — Dragon", "oracle_text": "Flying"}),
+            json!({"name": "Coil", "mana_cost": "{1}{U}", "type_line": "Instant — Omen", "oracle_text": "Draw.", "colors": ["U"]})), None, true, 0);
+        assert_eq!(o.frame, "omen");
+    }
+
+    #[test]
+    fn split_room_aftermath() {
+        let f = to_card(&card("split",
+            json!({"name": "Fire", "mana_cost": "{1}{R}", "type_line": "Instant", "oracle_text": "Fire deals 2 damage."}),
+            json!({"name": "Ice", "mana_cost": "{1}{U}", "type_line": "Instant", "oracle_text": "Tap target permanent."})), None, true, 0);
+        assert_eq!((f.frame.as_str(), f.color.as_str(), f.half.color.as_str()), ("split", "R", "U"));
+        let r = to_card(&card("split",
+            json!({"name": "Bottomless Pool", "mana_cost": "{U}", "type_line": "Enchantment — Room", "oracle_text": "x"}),
+            json!({"name": "Locker Room", "mana_cost": "{4}{U}", "type_line": "Enchantment — Room", "oracle_text": "y"})), None, true, 0);
+        assert_eq!(r.frame, "room");
+        let a = to_card(&card("split",
+            json!({"name": "Cut", "mana_cost": "{1}{R}", "type_line": "Sorcery", "oracle_text": "Cut deals 4 damage."}),
+            json!({"name": "Ribbons", "mana_cost": "{X}{B}{B}", "type_line": "Sorcery", "oracle_text": "Aftermath (Cast this spell only from your graveyard.)"})), None, true, 0);
+        assert_eq!((a.frame.as_str(), a.half.color.as_str()), ("aftermath", "B"));
+    }
+
+    #[test]
+    fn class_case_battle() {
+        let one = |layout: &str, t: &str| json!({"layout": layout, "name": "X", "set": "tst", "rarity": "rare", "lang": "en", "type_line": t, "oracle_text": "x", "mana_cost": "{G}", "colors": ["G"], "defense": "3"});
+        assert_eq!(to_card(&one("class", "Enchantment — Class"), None, true, 0).frame, "class");
+        assert_eq!(to_card(&one("case", "Enchantment — Case"), None, true, 0).frame, "case");
+        let b = to_card(&one("normal", "Battle — Siege"), None, true, 0);
+        assert_eq!((b.frame.as_str(), b.loyalty.as_str()), ("battle", "3"));
+        assert_eq!(to_card(&one("normal", "Creature — Elf"), None, true, 0).frame, "normal");
+    }
 }
