@@ -75,6 +75,7 @@ enum Action {
     Prints,
     HalfArt,
     RemoveHalfArt,
+    SplitArt,
 }
 
 /// What the "Back side" section needs to know about the other cards.
@@ -719,6 +720,7 @@ fn second_half(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>) {
         _ => "Second half",
     };
     let frame = c.frame.clone();
+    let has_art = !c.art_path.is_empty();
     section(ui, title, |ui| {
         let h = &mut c.half;
         egui::Grid::new("half").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -750,6 +752,9 @@ fn second_half(ui: &mut Ui, c: &mut Card, actions: &mut Vec<Action>) {
                     }
                     if !h.art_path.is_empty() && ui.small_button("Remove").clicked() {
                         actions.push(Action::RemoveHalfArt);
+                    }
+                    if h.art_path.is_empty() && has_art && ui.small_button("Split the main art").on_hover_text("For a picture that holds both halves' art (like Scryfall's art for Rooms and split cards): cut it in two, one art per half.").clicked() {
+                        actions.push(Action::SplitArt);
                     }
                 });
                 ui.end_row();
@@ -1188,6 +1193,7 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str, a: Action) {
                 }
             }
         }
+        Action::SplitArt => app.split_art(id),
         Action::RemoveHalfArt => {
             if let Some(i) = app.idx(id) {
                 app.project.cards[i].half.art_path.clear();

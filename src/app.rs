@@ -1007,6 +1007,25 @@ impl App {
         self.jobs.push(Job { label: "Downloading art…".into(), done: Arc::default(), total: 0, rx });
     }
 
+    /// Cut a card's one shared picture into the art of its two halves.
+    pub fn split_art(&mut self, card_id: &str) {
+        let Some(i) = self.idx(card_id) else { return };
+        let c = &self.project.cards[i];
+        let src = self.project.resolve(&c.art_path);
+        match scryfall::split_shared_art(&src, &c.frame.clone()) {
+            Some((p1, p2)) => {
+                let (a, b) = (self.project.import_art(&p1), self.project.import_art(&p2));
+                let c = &mut self.project.cards[i];
+                c.art_path = a;
+                c.half.art_path = b;
+                c.crop = None;
+                self.changed();
+                self.toast("Each half now has its own art.");
+            }
+            None => self.toast("This picture doesn't look like two arts side by side."),
+        }
+    }
+
     pub fn set_art(&mut self, card_id: &str, src: &Path) {
         let stored = self.project.import_art(src);
         if let Some(i) = self.idx(card_id) {
@@ -1060,7 +1079,18 @@ impl App {
             }
             JobResult::ArtDownloaded { card_id, path, artist } => match path {
                 Ok(p) => {
-                    self.set_art(&card_id, &p);
+                    let frame = self.idx(&card_id).map(|i| (self.project.cards[i].frame.clone(), self.project.cards[i].full_image)).unwrap_or_default();
+                    let parts = if crate::model::sideways(&frame.0) && crate::model::two_part(&frame.0) && !frame.1 { scryfall::split_shared_art(&p, &frame.0) } else { None };
+                    match parts {
+                        Some((p1, p2)) => {
+                            self.set_art(&card_id, &p1);
+                            let stored = self.project.import_art(&p2);
+                            if let Some(i) = self.idx(&card_id) {
+                                self.project.cards[i].half.art_path = stored;
+                            }
+                        }
+                        None => self.set_art(&card_id, &p),
+                    }
                     if let Some(i) = self.idx(&card_id) {
                         if self.project.cards[i].artist.is_empty() {
                             self.project.cards[i].artist = artist;

@@ -699,6 +699,13 @@ fn start_decklist(app: &mut App, text: &str, lang: &str, dl: bool, real: bool, d
                         let fname = format!("{} ({}){}", face, sc["set"].as_str().unwrap_or(""), if real { " card" } else { "" });
                         if let Ok(p) = scryfall::download(&url, &folder, &fname) {
                             card.art_path = p.to_string_lossy().into_owned();
+                            // one picture with both halves' art: give each half its own
+                            if !real && crate::model::sideways(&card.frame) && crate::model::two_part(&card.frame) {
+                                if let Some((p1, p2)) = scryfall::split_shared_art(&p, &card.frame) {
+                                    card.art_path = p1.to_string_lossy().into_owned();
+                                    card.half.art_path = p2.to_string_lossy().into_owned();
+                                }
+                            }
                         }
                     }
                 }

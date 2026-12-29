@@ -695,3 +695,127 @@ mod layout_tests {
         assert_eq!(to_card(&one("normal", "Creature — Elf"), None, true, 0).frame, "normal");
     }
 }
+
+/// Split cards, Rooms and Aftermath come from Scryfall with one picture holding the art of both
+/// halves. Cut it into the two arts (each turned upright) and save them next to the original.
+/// Returns (first half, second half), or None when the picture doesn't look like two arts.
+pub fn split_shared_art(path: &Path, frame: &str) -> Option<(PathBuf, PathBuf)> {
+    use image::imageops;
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let stacked = h as f32 > w as f32 * 0.8;
+    if frame == "aftermath" && !stacked {
+        // only the upright half's art: nothing to split
+        return None;
+    }
+    let (a, b) = cut_band(&img, stacked);
+    let crop = |x: u32, y: u32, cw: u32, ch: u32| imageops::crop_imm(&img, x, y, cw.max(1), ch.max(1)).to_image();
+    let (first, second) = if stacked {
+        let top = crop(0, 0, w, a);
+        let bottom = crop(0, b, w, h - b);
+        match frame {
+            // the upright half is on top, the sideways one below
+            "aftermath" => (top, imageops::rotate90(&bottom)),
+            // printed sideways: the bottom of the picture is the left (first) half
+            _ => (imageops::rotate90(&bottom), imageops::rotate90(&top)),
+        }
+    } else {
+        (crop(0, 0, a, h), crop(b, 0, w - b, h))
+    };
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let dir = path.parent()?;
+    let p1 = dir.join(format!("{stem} (1).png"));
+    let p2 = dir.join(format!("{stem} (2).png"));
+    first.save(&p1).ok()?;
+    second.save(&p2).ok()?;
+    Some((p1, p2))
+}
+
+/// Where to cut a two-art picture: the plain band (frame border) between the arts nearest the
+/// middle, or the middle itself. Returns (end of the first part, start of the second).
+fn cut_band(img: &image::RgbaImage, stacked: bool) -> (u32, u32) {
+    let (w, h) = img.dimensions();
+    let len = if stacked { h } else { w };
+    let across = if stacked { w } else { h };
+    let spread = |i: u32| -> f32 {
+        let (mut s, mut s2, mut n) = (0f32, 0f32, 0f32);
+        let step = (across / 200).max(1);
+        let mut j = 0;
+        while j < across {
+            let p = if stacked { img.get_pixel(j, i) } else { img.get_pixel(i, j) };
+            let l = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            s += l;
+            s2 += l * l;
+            n += 1.0;
+            j += step;
+        }
+        let m = s / n;
+        (s2 / n - m * m).max(0.0).sqrt()
+    };
+    let (lo, hi) = ((len as f32 * 0.3) as u32, (len as f32 * 0.7) as u32);
+    let vals: Vec<f32> = (lo..hi).map(spread).collect();
+    let mid = len / 2;
+    let typical = {
+        let mut v = vals.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    // a line counts as border when it's much flatter than the art around it
+    let flat = |v: f32| v < 6.0 || (v < 20.0 && v < typical * 0.25);
+    let best = (lo..hi).filter(|&i| flat(vals[(i - lo) as usize])).min_by_key(|&i| (i as i64 - mid as i64).abs());
+    match best {
+        Some(i) => {
+            let (mut a, mut b) = (i, i);
+            while a > lo && flat(vals[(a - 1 - lo) as usize]) {
+                a -= 1;
+            }
+            while b + 1 < hi && flat(vals[(b + 1 - lo) as usize]) {
+                b += 1;
+            }
+            (a, b + 1)
+        }
+        None => (mid, mid),
+    }
+}
+
+#[cfg(test)]
+mod split_art_tests {
+    use super::*;
+
+    fn noisy(w: u32, h: u32, band: Option<(bool, u32, u32)>, seed: u32) -> image::RgbaImage {
+        let mut x = seed;
+        image::RgbaImage::from_fn(w, h, |i, j| {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            let v = (x >> 16) as u8;
+            let inband = band.map(|(st, a, b)| { let k = if st { j } else { i }; k >= a && k < b }).unwrap_or(false);
+            if inband { image::Rgba([10, 10, 10, 255]) } else if (if band.map(|b| b.0).unwrap_or(true) { j } else { i }) < (if band.map(|b| b.0).unwrap_or(true) { h } else { w }) / 2 { image::Rgba([v, v / 2, 40, 255]) } else { image::Rgba([40, v / 2, v, 255]) }
+        })
+    }
+
+    #[test]
+    fn splits_stacked_and_side_by_side() {
+        let dir = std::env::temp_dir().join("pf_split_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        // stacked (portrait), border 300..320: halves are turned upright
+        let p = dir.join("room.png");
+        noisy(400, 620, Some((true, 300, 320)), 1).save(&p).unwrap();
+        let (a, b) = split_shared_art(&p, "room").unwrap();
+        let (ia, ib) = (image::open(&a).unwrap(), image::open(&b).unwrap());
+        assert_eq!((ia.width(), ia.height()), (300, 400)); // bottom part (300 tall) rotated
+        assert_eq!((ib.width(), ib.height()), (300, 400));
+        // first half is the bottom (blue-ish)
+        let px = ia.to_rgba8().get_pixel(150, 200).0;
+        assert_eq!(px[0], 40);
+        // side by side
+        let p = dir.join("split.png");
+        noisy(800, 300, Some((false, 395, 405)), 2).save(&p).unwrap();
+        let (a, b) = split_shared_art(&p, "split").unwrap();
+        assert_eq!(image::open(&a).unwrap().width(), 395);
+        assert_eq!(image::open(&b).unwrap().width(), 395);
+        // aftermath with a landscape picture: nothing to split
+        assert!(split_shared_art(&p, "aftermath").is_none());
+    }
+}
